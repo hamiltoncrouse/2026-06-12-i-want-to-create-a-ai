@@ -94,6 +94,7 @@ const bundledGenreFiles = [
 // Curated playlists — a separate concept from genres. These are vibe-based sets;
 // the labels override is for any name that title-casing doesn't capture well.
 const playlistFiles = [
+  'discover.json',
   'late-night-radio.json',
   'sunday-morning.json',
   'road-trip.json',
