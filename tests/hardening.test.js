@@ -42,6 +42,7 @@ test('library scan refuses private hosts and survives messy manifests', async ()
 
   globalThis.fetch = async () => new Response(JSON.stringify({ tracks: [
     null, 42, { file: 7 }, 'Artist - 100% Pure.mp3', { title: 'Named', artist: 'Someone', file: 'sub/named.mp3' },
+    { title: 'Hot Burrito #1', artist: 'The Flying Burrito Brothers', file: '714 - The Flying Burrito Brothers - Hot Burrito #1.mp3' },
   ] }), { headers: { 'content-type': 'text/plain' } })
   res = response()
   await libraryHandler({ query: { url: 'https://example.com/music/list.json?v=2' } }, res)
@@ -49,6 +50,7 @@ test('library scan refuses private hosts and survives messy manifests', async ()
   assert.deepEqual(res.body.tracks.map(({ title, artist, url }) => ({ title, artist, url })), [
     { title: '100% Pure', artist: 'Artist', url: 'https://example.com/music/Artist%20-%20100%%20Pure.mp3' },
     { title: 'Named', artist: 'Someone', url: 'https://example.com/music/sub/named.mp3' },
+    { title: 'Hot Burrito #1', artist: 'The Flying Burrito Brothers', url: 'https://example.com/music/714%20-%20The%20Flying%20Burrito%20Brothers%20-%20Hot%20Burrito%20%231.mp3' },
   ])
 })
 

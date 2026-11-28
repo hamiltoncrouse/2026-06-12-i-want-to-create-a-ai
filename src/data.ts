@@ -47,7 +47,7 @@ export function cleanVenue(venue: VenueProfile): VenueProfile {
   }
 }
 
-export const defaultFolderUrl = 'https://mwalk.neocities.org/music/manifest.json'
+export const defaultFolderUrl = import.meta.env.VITE_MUSIC_MANIFEST_URL || 'https://mwalk.neocities.org/music/manifest.json'
 
 export const demoTracks: Track[] = [
   {

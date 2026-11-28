@@ -131,7 +131,9 @@ function trackFromManifestItem(item, index, manifestUrl) {
   if (typeof file !== 'string' || !audioExtensions.test(file)) return null
 
   const base = new URL('.', manifestUrl).toString()
-  const url = absoluteUrl(file, base)
+  // A raw manifest filename may include a literal hash (e.g. Hot Burrito #1.mp3).
+  const rawFile = item.file === file && !/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(file)
+  const url = absoluteUrl(rawFile ? file.replace(/#(?!t=)/g, '%23') : file, base)
   const parsed = splitArtistTitle(item.title || fileNameFromUrl(file))
 
   return {
@@ -142,6 +144,13 @@ function trackFromManifestItem(item, index, manifestUrl) {
     source: 'folder',
     ...trackMetadata(item),
   }
+}
+
+export function parseManifestTracks(manifest, url) {
+  const items = Array.isArray(manifest) ? manifest : manifest?.tracks || manifest?.files || []
+  return (Array.isArray(items) ? items : [])
+    .map((item, index) => trackFromManifestItem(item, index, url))
+    .filter(Boolean)
 }
 
 function parseHtmlLinks(html, folderUrl) {
@@ -196,11 +205,7 @@ export default async function handler(req, res) {
     let tracks = []
 
     if (contentType.includes('json') || /\.json$/i.test(new URL(finalUrl).pathname)) {
-      const json = JSON.parse(body)
-      const items = Array.isArray(json) ? json : json?.tracks || json?.files || []
-      tracks = (Array.isArray(items) ? items : [])
-        .map((item, index) => trackFromManifestItem(item, index, finalUrl))
-        .filter(Boolean)
+      tracks = parseManifestTracks(JSON.parse(body), finalUrl)
     } else {
       tracks = parseHtmlLinks(body, finalUrl)
     }

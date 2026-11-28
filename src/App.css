@@ -1106,6 +1106,63 @@ textarea {
   gap: 7px;
 }
 
+.genrePicker {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.genreGroups,
+.genreSelections {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 9px;
+}
+
+.genreGroups {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 7px;
+}
+
+.genreGroup,
+.genreSelections button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 34px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 2px;
+  color: var(--muted);
+  background: transparent;
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.genreGroup[aria-pressed='true'] {
+  color: var(--dj);
+  box-shadow: inset 0 -2px var(--dj);
+}
+
+.genreGroupCount,
+.genreCount {
+  color: inherit;
+  opacity: 0.8;
+  font: 10px var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.genreSelections button {
+  min-height: 30px;
+  color: var(--dj);
+}
+
+.genreSelections button:disabled {
+  opacity: 0.55;
+}
+
 .genreChip,
 .freqChip,
 .artistChip {

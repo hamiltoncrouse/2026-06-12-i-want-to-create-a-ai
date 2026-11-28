@@ -31,6 +31,8 @@ import {
 } from 'lucide-react'
 import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
+import { GenrePicker } from './GenrePicker'
+import { genreLabel, genreOptions, mergeGenreTracks, type GenreOption } from './genreCatalog'
 import {
   blankVenue,
   breakKindLabels,
@@ -58,38 +60,6 @@ import type {
   VenueProfile,
   VoiceName,
 } from './types'
-
-// Pretty display names for genre manifest files.
-const genreLabelOverrides: Record<string, string> = {
-  'punk-newwave': 'Punk / New Wave',
-  standards: 'Great American Songbook',
-  'humorous-novelty': 'Novelty',
-}
-function prettyGenre(file: string) {
-  const base = file.replace(/\.json$/i, '')
-  if (genreLabelOverrides[base]) return genreLabelOverrides[base]
-  return base
-    .split(/[-_]/)
-    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-    .join(' ')
-}
-// Genre files the app always offers (when reachable) even if the remote
-// index.json has not been updated to list them yet.
-const bundledGenreFiles = [
-  'rock.json',
-  'hard-rock.json',
-  'prog-rock.json',
-  'punk-newwave.json',
-  'folk.json',
-  'country.json',
-  'jazz.json',
-  'disco.json',
-  'oldies.json',
-  'musicals.json',
-  'standards.json',
-  'humorous-novelty.json',
-  'grateful-dead-live.json',
-]
 
 // Curated playlists — a separate concept from genres. These are vibe-based sets;
 // the labels override is for any name that title-casing doesn't capture well.
@@ -121,25 +91,6 @@ function playlistHue(file: string) {
   let hash = 0
   for (const char of file) hash = (hash * 31 + char.charCodeAt(0)) >>> 0
   return hash % 360
-}
-
-// Some genres show a logo instead of a text label on their chip.
-function genreIcon(file: string) {
-  const base = file.replace(/\.json$/i, '')
-  if (base === 'grateful-dead-live') return <StealYourFace size={20} className="genreStealie" />
-  return null
-}
-// A genre chip's contents: the logo when one exists, otherwise the name.
-function GenreLabel({ file, label }: { file: string; label: string }) {
-  const icon = genreIcon(file)
-  if (icon) {
-    return (
-      <span className="genreChipIcon" role="img" aria-label={label} title={label}>
-        {icon}
-      </span>
-    )
-  }
-  return <>{label}</>
 }
 
 // The folder the manifest and genre files live in.
@@ -249,7 +200,6 @@ function matchTrackForRequest(text: string, tracks: Track[]) {
 }
 import { useStation } from './useStation'
 import { Visualizer } from './Visualizer'
-import { StealYourFace } from './StealYourFace'
 import { feedback } from './feedback'
 
 type Tab = 'onair' | 'djs' | 'library' | 'station'
@@ -346,7 +296,7 @@ function App() {
   const [bloomKey, setBloomKey] = useState(0)
   const [requestDraft, setRequestDraft] = useState('')
   const [listenerRequests, setListenerRequests] = useState<ListenerRequest[]>([])
-  const [genreList, setGenreList] = useState<{ file: string; label: string }[]>([])
+  const [genreList, setGenreList] = useState<GenreOption[]>([])
   // Always start on "All" (everything); genre filtering is a per-session
   // choice that resets each time the app opens.
   const [selectedGenres, setSelectedGenres] = useState<string[]>([])
@@ -602,42 +552,31 @@ function App() {
     return () => window.clearInterval(interval)
   }, [])
 
-  // Build the genre picker from the app's known genre files plus anything the
-  // remote index.json lists — but never from a playlist file, so playlists and
-  // genres stay fully separate even if index.json gets repurposed. Each
-  // candidate is probed so only genres that actually resolve are shown.
+  // The catalog adds refinements without changing the legacy index or presets.
   useEffect(() => {
     let cancelled = false
-    const playlistSet = new Set(playlistFiles)
-    ;(async () => {
-      const candidates = new Set(bundledGenreFiles)
+    const readIndex = async (file: string): Promise<unknown> => {
       try {
-        const response = await fetch(`${musicBase}index.json`)
-        if (response.ok) {
-          const obj = (await response.json()) as Record<string, number>
-          for (const file of Object.keys(obj)) candidates.add(file)
-        }
+        const response = await fetch(`${musicBase}${file}`)
+        return response.ok ? await response.json() : null
       } catch {
-        // No index available; fall back to the known genre files.
+        return null
       }
-      for (const playlist of playlistSet) candidates.delete(playlist)
+    }
+    ;(async () => {
+      const [index, legacy] = await Promise.all([readIndex('genre-index.json'), readIndex('index.json')])
+      if (cancelled) return
       const checked = await Promise.all(
-        [...candidates].map(async (file) => {
+        genreOptions(index, legacy, playlistFiles).map(async (option) => {
           try {
-            const probe = await fetch(`${musicBase}${file}`, { method: 'HEAD' })
-            return probe.ok ? file : null
+            const probe = await fetch(`${musicBase}${option.file}`, { method: 'HEAD' })
+            return probe.ok ? option : null
           } catch {
             return null
           }
         }),
       )
-      if (cancelled) return
-      const files = checked.filter((file): file is string => Boolean(file))
-      if (!files.length) return
-      const list = files
-        .map((file) => ({ file, label: prettyGenre(file) }))
-        .sort((a, b) => a.label.localeCompare(b.label))
-      setGenreList(list)
+      if (!cancelled) setGenreList(checked.filter((option) => option !== null))
     })()
     return () => {
       cancelled = true
@@ -772,8 +711,10 @@ function App() {
   // Load the selected genres (or the whole library) into rotation. Genre files
   // and the full manifest both come through the library API, which parses the
   // rich per-track metadata; tracks are merged, de-duped, and shuffled.
+  const genreLoadRef = useRef(0)
   const loadGenres = useCallback(
     async (genres: string[]) => {
+      const requestId = ++genreLoadRef.current
       setScanning(true)
       setLibraryMessage(genres.length ? 'Loading your genres' : 'Loading all music')
       const fetchTracks = async (sources: string[]) => {
@@ -791,16 +732,7 @@ function App() {
             }
           }),
         )
-        const seen = new Set<string>()
-        const tracks: Track[] = []
-        for (const list of lists) {
-          for (const track of list) {
-            if (!seen.has(track.url)) {
-              seen.add(track.url)
-              tracks.push(track)
-            }
-          }
-        }
+        const tracks = mergeGenreTracks(lists)
         // Which selected genre files came back empty (missing/404/no audio).
         const missing = sources.filter((_, index) => lists[index].length === 0)
         return { tracks, missing }
@@ -808,6 +740,7 @@ function App() {
 
       try {
         const { tracks, missing } = await fetchTracks(genres)
+        if (requestId !== genreLoadRef.current) return
         if (tracks.length) {
           // Drop any genres that returned nothing so the picker reflects reality.
           if (missing.length) {
@@ -815,7 +748,7 @@ function App() {
             setSelectedGenres(kept)
             setLibraryMessage(
               `${kept.length || 'All'} genre${kept.length === 1 ? '' : 's'} · ${tracks.length} tracks · ${missing
-                .map(prettyGenre)
+                .map(genreLabel)
                 .join(', ')} unavailable`,
             )
           } else {
@@ -830,11 +763,12 @@ function App() {
           // The whole selection is unavailable — fall back to everything so the
           // room never goes silent, and reset the picker to All.
           const all = await fetchTracks([])
+          if (requestId !== genreLoadRef.current) return
           setSelectedGenres([])
           if (all.tracks.length) {
             commitLibrary(all.tracks)
             setLibraryMessage(
-              `${missing.map(prettyGenre).join(', ')} unavailable — playing all · ${all.tracks.length} tracks`,
+              `${missing.map(genreLabel).join(', ')} unavailable — playing all · ${all.tracks.length} tracks`,
             )
           } else {
             setLibraryMessage('Could not load music right now')
@@ -843,7 +777,7 @@ function App() {
           setLibraryMessage('Could not load music right now')
         }
       } finally {
-        setScanning(false)
+        if (requestId === genreLoadRef.current) setScanning(false)
       }
     },
     [commitLibrary],
@@ -854,15 +788,13 @@ function App() {
       feedback('select')
       // Choosing a genre turns any active playlist off — they don't mix.
       setSelectedPlaylist(null)
-      setSelectedGenres((current) => {
-        const next = current.includes(file)
-          ? current.filter((genre) => genre !== file)
-          : [...current, file]
-        loadGenres(next)
-        return next
-      })
+      const next = selectedGenres.includes(file)
+        ? selectedGenres.filter((genre) => genre !== file)
+        : [...selectedGenres, file]
+      setSelectedGenres(next)
+      loadGenres(next)
     },
-    [loadGenres],
+    [loadGenres, selectedGenres],
   )
 
   const selectAllGenres = useCallback(() => {
@@ -1555,31 +1487,14 @@ function App() {
                 </span>
                 {scanning && <Loader2 className="spinIcon" size={15} aria-hidden="true" />}
               </div>
-              <div className="genreOptions">
-                <button
-                  type="button"
-                  className={
-                    selectedGenres.length === 0 && !selectedPlaylist
-                      ? 'genreChip active'
-                      : 'genreChip'
-                  }
-                  onClick={selectAllGenres}
-                  disabled={scanning}
-                >
-                  All
-                </button>
-                {genreList.map((genre) => (
-                  <button
-                    key={genre.file}
-                    type="button"
-                    className={selectedGenres.includes(genre.file) ? 'genreChip active' : 'genreChip'}
-                    onClick={() => toggleGenre(genre.file)}
-                    disabled={scanning}
-                  >
-                    <GenreLabel file={genre.file} label={genre.label} />
-                  </button>
-                ))}
-              </div>
+              <GenrePicker
+                genres={genreList}
+                selected={selectedGenres}
+                allActive={selectedGenres.length === 0 && !selectedPlaylist}
+                onClear={selectAllGenres}
+                onToggle={toggleGenre}
+                disabled={scanning}
+              />
             </div>
 
             {playlistList.length > 0 && (
@@ -1938,29 +1853,13 @@ function App() {
                 {genreList.length > 0 && (
                   <div className="wideField">
                     <span className="fieldLabel">Genres this DJ opens with</span>
-                    <div className="genreOptions">
-                      <button
-                        type="button"
-                        className={
-                          (draftDj.genres?.length ?? 0) === 0 ? 'genreChip active' : 'genreChip'
-                        }
-                        onClick={clearDraftGenres}
-                      >
-                        All
-                      </button>
-                      {genreList.map((genre) => (
-                        <button
-                          key={genre.file}
-                          type="button"
-                          className={
-                            draftDj.genres?.includes(genre.file) ? 'genreChip active' : 'genreChip'
-                          }
-                          onClick={() => toggleDraftGenre(genre.file)}
-                        >
-                          <GenreLabel file={genre.file} label={genre.label} />
-                        </button>
-                      ))}
-                    </div>
+                    <GenrePicker
+                      genres={genreList}
+                      selected={draftDj.genres ?? []}
+                      allActive={!draftDj.genres?.length}
+                      onClear={clearDraftGenres}
+                      onToggle={toggleDraftGenre}
+                    />
                   </div>
                 )}
 
