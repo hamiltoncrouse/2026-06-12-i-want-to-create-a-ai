@@ -1,6 +1,6 @@
 import { spokenStationId } from '../lib/station-id.js'
 import { completeTakes, playLockedBreak } from './lockedBreak'
-import { awaitPaulBreak, previousForBreak, recordTakes } from './breakPreparation'
+import { openingBreak, prepareTransition, previousForBreak, readyBreak, recordTakes, waitForMusic } from './breakPreparation'
 import { callSegments } from './callSegments'
 import { createPaulShow, isPaulShow, queuedForBreak, slotKind, type Contest } from './paulShow'
 import { createStationMemory, matchesBackgroundBreak, createDjProfileChangeDetector } from './stationMemory'
@@ -263,6 +263,10 @@ export function useStation(
   const [plannedNextIndex, setPlannedNextIndex] = useState<number | null>(null)
 
   const songRef = useRef<HTMLAudioElement | null>(null)
+  const nextSongRef = useRef<HTMLAudioElement | null>(null)
+  const stallRef = useRef({ time: 0, at: 0 })
+  const singlePlayerRef = useRef(false)
+  const queuedSkip = useRef<AbortController | null>(null)
   const breakRef = useRef<HTMLAudioElement | null>(null)
   const sfxRef = useRef<HTMLAudioElement | null>(null)
   // A silent loop that runs for the whole on-air session. Phones freeze a
@@ -283,6 +287,8 @@ export function useStation(
   const bgBreakRef = useRef<BackgroundBreak | null>(null)
   const bgGenRef = useRef(false)
   const sfxManifestRef = useRef<Record<string, string[]> | null>(null)
+  const preparedSfx = useRef(new Map<string, string>())
+  const stationClips = useRef(new Map<string, string>())
   const sfxRuntimeCacheRef = useRef<Map<string, Promise<string | null>>>(new Map())
   const sfxLimiterRef = useRef<DynamicsCompressorNode | null>(null)
   const sfxBufferCacheRef = useRef<Map<string, { buffer: AudioBuffer; gain: number } | null>>(
@@ -326,6 +332,24 @@ export function useStation(
   const recentArtistsRef = useRef<string[]>([])
   const passPlayedRef = useRef<Set<string>>(new Set())
   const preloadRef = useRef<Map<string, Promise<BreakPlan>>>(new Map())
+  // The log displays text only. Retire generated voice blobs when the
+  // corresponding plan ages out, giving any active playback time to finish.
+  const discardBreak = useCallback((key: string) => {
+    const cached = preloadRef.current.get(key)
+    preloadRef.current.delete(key)
+    if (!cached) return
+    void cached.then(plan => {
+      for (const take of plan.segments ?? []) {
+        const url = take.audioUrl
+        if (take.speaker !== 'spot' && url?.startsWith('blob:')) {
+          window.setTimeout(() => URL.revokeObjectURL(url), 180000)
+        }
+      }
+    })
+  }, [])
+  const discardBreaks = useCallback(() => {
+    for (const key of preloadRef.current.keys()) discardBreak(key)
+  }, [discardBreak])
   const standbyLinerRef = useRef<Map<string, Promise<BreakPlan | null>>>(new Map())
   const goodTracksRef = useRef<Set<string>>(new Set())
   const badTracksRef = useRef<Set<string>>(new Set())
@@ -352,10 +376,10 @@ export function useStation(
     const saved = memoryStore.current.read(dj.id)
     recentScriptsRef.current = saved.recentScripts
     showNotesRef.current = saved.showNotes
-    preloadRef.current.clear()
+    discardBreaks()
     if (bgBreakRef.current) URL.revokeObjectURL(bgBreakRef.current.url)
     bgBreakRef.current = null
-  }, [dj])
+  }, [dj, discardBreaks])
 
   useEffect(() => {
     contextRef.current = context
@@ -371,9 +395,9 @@ export function useStation(
 
   useEffect(() => {
     steeringRef.current = steering
-    preloadRef.current.clear()
+    discardBreaks()
     nextIndexPromiseRef.current = null
-  }, [steering])
+  }, [steering, discardBreaks])
 
   useEffect(() => {
     breakEveryRef.current = Math.max(1, breakEvery)
@@ -382,8 +406,8 @@ export function useStation(
   // Cached breaks were written for the old city; drop them so the next break
   // (including the warmed opener) reflects the new station context.
   useEffect(() => {
-    preloadRef.current.clear()
-  }, [context.city])
+    discardBreaks()
+  }, [context.city, discardBreaks])
 
   const selectUsageTip = useCallback((kind: BreakKind): UsageTip | undefined => {
     if (kind !== 'songTalk') return undefined
@@ -453,6 +477,8 @@ export function useStation(
 
   // Stop everything audible and retire any in-flight break or transition.
   const interrupt = useCallback(() => {
+    queuedSkip.current?.abort()
+    queuedSkip.current = null
     runRef.current += 1
     if (lockedBreakRef.current && songRef.current) {
       const audio = songRef.current
@@ -462,6 +488,7 @@ export function useStation(
     if (rampRef.current) cancelAnimationFrame(rampRef.current)
     rampRef.current = null
     window.speechSynthesis?.cancel()
+    sfxRef.current?.pause()
     breakRef.current?.pause()
     songRef.current?.pause()
     for (const source of activeSourcesRef.current) {
@@ -783,23 +810,34 @@ export function useStation(
     }
   }, [])
 
+  const warmSfx = useCallback(async (kind: BreakKind) => {
+    const category = breakSfxCategory[kind]
+    if (!category || kind === 'caller' || kind === 'commercial') return
+    const pool = (await loadSfxManifest())[category]
+    if (!pool?.length) return
+    const url = pool[Math.floor(Math.random() * pool.length)]
+    if (await loadSfxBuffer(url)) preparedSfx.current.set(category, url)
+  }, [loadSfxManifest, loadSfxBuffer])
+
   const playSfx = useCallback(
-    async (category: string) => {
-      const manifest = await loadSfxManifest()
+    async (category: string, cachedOnly: boolean, stale: () => boolean) => {
+      const prepared = preparedSfx.current.get(category)
+      if (cachedOnly && (!prepared || audioCtxRef.current?.state !== 'running')) return false
+      const manifest = cachedOnly ? {} : await loadSfxManifest()
       const pool = manifest[category]
       // Prefer a random bed from the pre-generated pool; else generate once.
-      const url = pool?.length
+      const url = cachedOnly ? prepared : pool?.length
         ? pool[Math.floor(Math.random() * pool.length)]
         : await getRuntimeSfx(category)
-      if (!url || stopRef.current) return false
+      if (!url || stale()) return false
 
       const ctx = audioCtxRef.current
       const limiter = sfxLimiterRef.current
       // Preferred path: decode, peak-normalize, and play through the SFX
       // limiter so the bed sits a notch under the DJ and never spikes.
       if (ctx && limiter) {
-        const entry = await loadSfxBuffer(url)
-        if (entry && !stopRef.current) {
+        const entry = cachedOnly ? sfxBufferCacheRef.current.get(url) : await loadSfxBuffer(url)
+        if (entry && !stale()) {
           ctx.resume().catch(() => undefined)
           return new Promise<boolean>((resolve) => {
             let settled = false
@@ -825,6 +863,7 @@ export function useStation(
         }
       }
 
+      if (cachedOnly || stale()) return false
       // Fallback: plain element playback at a trimmed volume.
       return new Promise<boolean>((resolve) => {
         if (!sfxRef.current) {
@@ -916,11 +955,11 @@ export function useStation(
     memoryStore.current.clear(djRef.current.id)
     recentScriptsRef.current = []
     showNotesRef.current = []
-    preloadRef.current.clear()
+    discardBreaks()
     if (bgBreakRef.current) URL.revokeObjectURL(bgBreakRef.current.url)
     bgBreakRef.current = null
     setStatus('DJ memory cleared on this device')
-  }, [])
+  }, [discardBreaks])
 
   const speakFallback = useCallback((text: string, onStarted?: () => void) => {
     return new Promise<void>((resolve) => {
@@ -1088,6 +1127,7 @@ export function useStation(
       onStarted?: () => void,
       isStale: () => boolean = () => stopRef.current,
       onRecording?: (id: string) => void,
+      manual = false,
     ) => {
       const voiced: BreakSegment[] = (plan.segments || []).filter((segment) => segment.audioUrl)
       if (!voiced.length && plan.audioUrl) {
@@ -1100,7 +1140,7 @@ export function useStation(
       const jingles = djRef.current.jingles
       let playedJingle = false
       if (
-        jingles?.length &&
+        !manual && jingles?.length &&
         plan.kind !== 'bumper' &&
         plan.kind !== 'commercial' &&
         voiced.length &&
@@ -1121,7 +1161,9 @@ export function useStation(
         voiced.some(take => take.speaker === 'spot')
       // The produced ads have their own cue. Paul reads solo from a clean mic.
       const sfxCategory = !paulCommercial && !hasRing && breakSfxCategory[plan.kind]
-      const playedSfx = !playedJingle && sfxCategory ? await playSfx(sfxCategory) : false
+      const playedSfx = !playedJingle && sfxCategory
+        ? await playSfx(sfxCategory, manual || djRef.current.id === 'sir-paul', isStale) : false
+      if (isStale()) return
       if (!playedSfx && plan.kind === 'bumper') {
         playStinger()
         await new Promise((resolve) => window.setTimeout(resolve, 260))
@@ -1324,41 +1366,61 @@ export function useStation(
     }
   }, [])
 
-  const probeTrack = useCallback((track: Track) => {
-    if (goodTracksRef.current.has(track.id)) return Promise.resolve(true)
+  // Keep one extra player. Use the same element for the probe, buffering
+  // and actual playback so a handoff never has to reopen a buffered stream.
+  const bufferNext = useCallback((track: Track) => {
+    const audio = nextSongRef.current ??= new Audio()
+    if (audio.getAttribute('src') !== track.url || audio.error) {
+      audio.pause()
+      audio.loop = false
+      audio.preload = 'auto'
+      audio.src = track.url
+      audio.load()
+    }
+    return audio
+  }, [])
+
+  const probeTrack = useCallback((track: Track, buffer = false) => {
     if (badTracksRef.current.has(track.id)) return Promise.resolve(false)
+    const buffered = buffer && !singlePlayerRef.current ? bufferNext(track) : undefined
+    if (goodTracksRef.current.has(track.id)) return Promise.resolve(true)
     return new Promise<boolean>((resolve) => {
-      const probe = new Audio()
-      probe.preload = 'metadata'
+      const probe = buffered ?? new Audio()
       let settled = false
       const finish = (ok: boolean, remember: boolean) => {
         if (settled) return
         settled = true
-        probe.onloadedmetadata = null
-        probe.onerror = null
-        probe.removeAttribute('src')
-        if (remember) {
+        window.clearTimeout(timer)
+        probe.removeEventListener('loadedmetadata', loaded)
+        probe.removeEventListener('error', failed)
+        if (remember && probe.getAttribute('src') === track.url) {
           if (ok) goodTracksRef.current.add(track.id)
-          else badTracksRef.current.add(track.id)
+          else if (navigator.onLine && probe.error?.code !== 2) badTracksRef.current.add(track.id)
         }
+        if (!buffered) probe.removeAttribute('src')
         resolve(ok)
       }
       const timer = window.setTimeout(() => finish(true, false), PROBE_TIMEOUT_MS)
-      probe.onloadedmetadata = () => {
-        window.clearTimeout(timer)
-        finish(true, true)
+      const loaded = () => finish(true, true)
+      const failed = () => {
+        if (probe.getAttribute('src') !== track.url) return finish(true, false)
+        const temporary = !navigator.onLine || probe.error?.code === 2
+        finish(temporary, !temporary)
       }
-      probe.onerror = () => {
-        window.clearTimeout(timer)
-        finish(false, true)
+      probe.addEventListener('loadedmetadata', loaded)
+      probe.addEventListener('error', failed)
+      if (!buffered) {
+        probe.preload = 'metadata'
+        probe.src = track.url
+        probe.load()
+      } else if (probe.readyState >= 1) {
+        loaded()
       }
-      probe.src = track.url
-      probe.load()
     })
-  }, [])
+  }, [bufferNext])
 
   const findPlayableIndex = useCallback(
-    async (from: number, excluded = new Set<number>()) => {
+    async (from: number, excluded = new Set<number>(), buffer = false) => {
       const activeTracks = tracksRef.current
       if (!hasSteering(steeringRef.current)) {
         for (let step = 0; step < activeTracks.length; step++) {
@@ -1366,7 +1428,7 @@ export function useStation(
           if (excluded.has(index)) continue
           const track = activeTracks[index]
           if (!track) break
-          if (await probeTrack(track)) return index
+          if (await probeTrack(track, buffer)) return index
         }
         return from
       }
@@ -1410,7 +1472,7 @@ export function useStation(
 
       for (const candidate of probeCandidates) {
         const track = activeTracks[candidate.index]
-        if (track && (await probeTrack(track))) return candidate.index
+        if (track && (await probeTrack(track, buffer))) return candidate.index
       }
 
       // If all preferred candidates are unavailable, keep the station moving
@@ -1419,13 +1481,13 @@ export function useStation(
         const index = (from + step) % activeTracks.length
         if (excluded.has(index) || blocked.some((candidate) => candidate.index === index)) continue
         const track = activeTracks[index]
-        if (track && (await probeTrack(track))) return index
+        if (track && (await probeTrack(track, buffer))) return index
       }
 
       blocked.sort((a, b) => b.score - a.score)
       for (const candidate of blocked.slice(0, 8)) {
         const track = activeTracks[candidate.index]
-        if (track && (await probeTrack(track))) return candidate.index
+        if (track && (await probeTrack(track, buffer))) return candidate.index
       }
       return from
     },
@@ -1541,7 +1603,8 @@ export function useStation(
     ].join(':')
     const existing = preloadRef.current.get(key)
     if (existing) return existing
-    if (cachedOnly) return Promise.resolve(null)
+    if (cachedOnly || !navigator.onLine) return Promise.resolve(null)
+    if (djRef.current.id === 'sir-paul') void warmSfx(kind)
 
     // A produced spot (e.g. Johnny London's Blue Ribbon Pontiac ad) replaces
     // the AI commercial on its scheduled cadence: host lines are still voiced
@@ -1578,6 +1641,7 @@ export function useStation(
         // the writer script the DJ's answer around what was actually said.
         const breakResponse = await fetch('/api/dj-break', {
           method: 'POST',
+          signal: AbortSignal.timeout(60000),
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             dj: djRef.current,
@@ -1640,12 +1704,20 @@ export function useStation(
             // can't lose a network race and get silently skipped.
             if (segment.speaker === 'spot' && !segment.audioUrl.startsWith('blob:')) {
               try {
-                const assetResponse = await fetch(segment.audioUrl)
-                if (assetResponse.ok) {
-                  segment.audioUrl = URL.createObjectURL(await assetResponse.blob())
+                const url = segment.audioUrl
+                let clip = stationClips.current.get(url)
+                if (!clip) {
+                  const response = await fetch(url, { signal: AbortSignal.timeout(5000) })
+                  if (!response.ok) throw new Error('Missing cue')
+                  const blob = await response.blob()
+                  if (!blob.size || !blob.type.startsWith('audio/')) throw new Error('Invalid cue')
+                  clip = URL.createObjectURL(blob)
+                  stationClips.current.set(url, clip)
                 }
+                segment.audioUrl = clip
               } catch {
-                // Keep the static URL as a fallback.
+                // A remote URL is not proof that the clip can play offline.
+                if (activeDj.id === 'sir-paul') segment.audioUrl = undefined
               }
             }
             return
@@ -1676,6 +1748,7 @@ export function useStation(
                 : undefined
           const voiceResponse = await fetch('/api/voice', {
             method: 'POST',
+            signal: AbortSignal.timeout(55000),
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               text:
@@ -1711,16 +1784,20 @@ export function useStation(
     if (djRef.current.id === 'sir-paul') {
       void promise.then(plan => {
         if (!completeTakes(plan).length && preloadRef.current.get(key) === promise) {
-          preloadRef.current.delete(key)
+          discardBreak(key)
         }
       })
     }
     if (preloadRef.current.size > 10) {
       const oldest = preloadRef.current.keys().next().value
-      if (oldest) preloadRef.current.delete(oldest)
+      if (oldest) discardBreak(oldest)
     }
     return promise
-  }, [makeBackupBreak, selectUsageTip])
+  }, [discardBreak, makeBackupBreak, selectUsageTip, warmSfx])
+
+  const warmTransition = useCallback((next: number, previous: number) => {
+    prepareTransition(requestBreak, djRef.current.id === 'sir-paul', next, resolveKind(), previous)
+  }, [requestBreak, resolveKind])
 
   useEffect(() => {
     if (!tracksRef.current.length) return
@@ -1731,11 +1808,11 @@ export function useStation(
         const nextIndex = await findPlayableIndex(
           (fromIndex + 1) % Math.max(1, tracksRef.current.length),
         )
-        if (cancelled) return
+        if (cancelled || fromIndex !== indexRef.current || nextIndexPromiseRef.current) return
         setPlannedNextIndex(nextIndex)
         nextIndexPromiseRef.current = Promise.resolve(nextIndex)
         if (phaseRef.current === 'song') {
-          requestBreak(nextIndex, resolveKind(), fromIndex)
+          warmTransition(nextIndex, fromIndex)
         }
       })()
     }, 250)
@@ -1743,16 +1820,20 @@ export function useStation(
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [findPlayableIndex, requestBreak, resolveKind, steering])
+  }, [findPlayableIndex, warmTransition, steering])
 
   const requestBreakForAir = useCallback(
-    async (index: number, kind: BreakKind, previousIndex?: number) => {
+    async (index: number, kind: BreakKind, previousIndex?: number, opening = false, manual = false) => {
       const paul = djRef.current.id === 'sir-paul'
-      const cachedOnly = paul && document.hidden
-      const breakPromise = requestBreak(index, kind, previousIndex, cachedOnly)
-      if (paul) {
-        return awaitPaulBreak(breakPromise, cachedOnly, kind === 'intro' || previousIndex === undefined)
+      if (manual || !navigator.onLine || (paul && (!opening || document.hidden))) {
+        const preferred = requestBreak(index, kind, previousIndex, true)
+        if (paul && kind === 'songTalk' && previousIndex !== undefined) {
+          return readyBreak(preferred, requestBreak(index, kind, undefined, true))
+        }
+        return readyBreak(preferred)
       }
+      const breakPromise = requestBreak(index, kind, previousIndex)
+      if (paul) return openingBreak(breakPromise)
       const standbyPromise = requestStandbyLiner()
       let fallbackTimer: number | undefined
       const gracePromise = new Promise<'grace'>((resolve) => {
@@ -1797,14 +1878,14 @@ export function useStation(
     (index: number) => {
       const promise = (async () => {
         const length = Math.max(1, tracksRef.current.length)
-        return findPlayableIndex((index + 1) % length)
+        return findPlayableIndex((index + 1) % length, new Set(), true)
       })()
       promise.catch(() => undefined)
       nextIndexPromiseRef.current = promise
-      promise.then((nextIndex) => setPlannedNextIndex(nextIndex)).catch(() => undefined)
-
       void (async () => {
         const nextIndex = await promise
+        if (nextIndexPromiseRef.current !== promise) return
+        setPlannedNextIndex(nextIndex)
         // Use the same probed/steered successor that advance() will play.
         // Guessing index + 1 produces a stale custom break when that track is
         // unavailable or steering chooses another song.
@@ -1812,21 +1893,21 @@ export function useStation(
           void prepareBackgroundBreak(index, nextIndex)
         }
         const songsUntilBreak = Math.max(0, breakEveryRef.current - songsSinceBreakRef.current)
-        const breakKind = resolveKind()
-        if (songsUntilBreak === 0) {
-          requestBreak(nextIndex, resolveKind(), index)
+        if (songsUntilBreak === 0 || listenerRequestsRef.current.some(request => request.audioUrl)) {
+          warmTransition(nextIndex, index)
           return
         }
 
         const sequence = await findPlayableSequence(nextIndex, songsUntilBreak + 1)
         const previousBreakIndex = sequence[songsUntilBreak - 1]
         const nextBreakIndex = sequence[songsUntilBreak]
-        if (typeof previousBreakIndex === 'number' && typeof nextBreakIndex === 'number') {
-          requestBreak(nextBreakIndex, breakKind, previousBreakIndex)
+        if (nextIndexPromiseRef.current === promise &&
+            typeof previousBreakIndex === 'number' && typeof nextBreakIndex === 'number') {
+          warmTransition(nextBreakIndex, previousBreakIndex)
         }
       })()
     },
-    [findPlayableIndex, findPlayableSequence, requestBreak, resolveKind, prepareBackgroundBreak],
+    [findPlayableIndex, findPlayableSequence, warmTransition, prepareBackgroundBreak],
   )
 
   const updateMediaSession = useCallback((track: Track) => {
@@ -1849,16 +1930,34 @@ export function useStation(
 
   const beginSong = useCallback(
     (index: number, count: number, duck = DUCK_LEVEL) => {
-      const audio = getSongAudio()
       const track = tracksRef.current[index]
       if (!track) return
+      const old = getSongAudio()
+      const prepared = nextSongRef.current
+      if (!singlePlayerRef.current && prepared?.getAttribute('src') === track.url && !prepared.error) {
+        old.onended = old.onerror = old.ontimeupdate = old.onplaying = null
+        old.pause()
+        old.removeAttribute('src')
+        old.load()
+        nextSongRef.current = old
+        songRef.current = prepared
+      }
+      let audio = getSongAudio()
+      stallRef.current = { time: 0, at: 0 }
       audio.onended = () => {
         if (stopRef.current) return
         advanceRef.current(index, count, true)
       }
       audio.onerror = () => {
-        if (stopRef.current) return
-        if (track.id) badTracksRef.current.add(track.id)
+        if (stopRef.current || songRef.current !== audio || indexRef.current !== index) return
+        if (!navigator.onLine && (nextSongRef.current?.readyState ?? 0) < 3) {
+          setStatus('Waiting for connection')
+          return
+        }
+        if (track.id && navigator.onLine && audio.error?.code !== 2) {
+          goodTracksRef.current.delete(track.id)
+          badTracksRef.current.add(track.id)
+        }
         advanceRef.current(index, count, false)
       }
       audio.ontimeupdate = () => {
@@ -1870,12 +1969,12 @@ export function useStation(
       audio.loop = false
       duckRef.current = duck
       applyVolumes()
-      if (audio.currentSrc !== track.url) {
+      if (audio.getAttribute('src') !== track.url || audio.error) {
         audio.src = track.url
         audio.load()
       }
       try {
-        audio.currentTime = 0
+        if (audio.currentTime !== 0) audio.currentTime = 0
       } catch {
         // Some remote files cannot seek until metadata is available.
       }
@@ -1901,8 +2000,23 @@ export function useStation(
           bgCustomDueRef.current = false
         }
       }
-      audio.play().catch(() => {
-        setStatus('Tap play to enable audio')
+      const run = runRef.current
+      audio.play().catch(error => {
+        if (run !== runRef.current || stopRef.current || songRef.current !== audio ||
+            indexRef.current !== index || error.name !== 'NotAllowedError') return
+        if (audio === old) return setStatus('Tap play to enable audio')
+        // Some phones grant autoplay only to the original element.
+        singlePlayerRef.current = true
+        old.onended = audio.onended
+        old.onerror = audio.onerror
+        old.ontimeupdate = audio.ontimeupdate
+        audio.onended = audio.onerror = audio.ontimeupdate = null
+        nextSongRef.current = audio
+        songRef.current = old
+        audio = old
+        audio.src = track.url
+        audio.volume = duckRef.current * masterRef.current
+        audio.play().catch(() => setStatus('Tap play to enable audio'))
       })
       try {
         if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing'
@@ -1963,7 +2077,7 @@ export function useStation(
   )
 
   const playBreakThenSong = useCallback(
-    async (index: number, count: number, previousIndex?: number) => {
+    async (index: number, count: number, previousIndex?: number, action: 'opening' | 'manual' | 'auto' = 'auto') => {
       const activeTracks = tracksRef.current
       if (!activeTracks.length || stopRef.current) return
       const run = runRef.current
@@ -1986,7 +2100,7 @@ export function useStation(
         setCurrentIndex(index)
         setNowScript('Preparing Sir Paul’s next break…')
       }
-      const breakPlan = await requestBreakForAir(index, breakKind, previousIndex)
+      const breakPlan = await requestBreakForAir(index, breakKind, previousIndex, action === 'opening', action === 'manual')
       if (stale()) return
       const rollMusic = () => {
         if (stale()) return
@@ -2053,7 +2167,7 @@ export function useStation(
       setCurrentIndex(index)
       setProgress({ time: 0, duration: 0 })
 
-      if (paul && document.hidden) {
+      if ((paul || action === 'manual') && document.hidden) {
         lockedBreakRef.current = true
         duckRef.current = 1
         applyVolumes()
@@ -2084,7 +2198,7 @@ export function useStation(
         bed.load()
       }
       bed.play().catch(() => undefined)
-      await playPlanAudio(breakPlan, startSongUnder, onVoice, stale, onRecording)
+      await playPlanAudio(breakPlan, startSongUnder, onVoice, stale, onRecording, action === 'manual')
       if (stale()) return
 
       startSongUnder()
@@ -2103,6 +2217,8 @@ export function useStation(
   const advance = useCallback(
     async (fromIndex: number, prevCount: number, ended: boolean) => {
       if (stopRef.current) return
+      queuedSkip.current?.abort()
+      queuedSkip.current = null
       const run = runRef.current
       const nextCount = prevCount + 1
       countRef.current = nextCount
@@ -2118,7 +2234,7 @@ export function useStation(
         const newOrder = shuffleTracks(tracksRef.current)
         tracksRef.current = newOrder
         setTracks(newOrder)
-        preloadRef.current.clear()
+        discardBreaks()
         nextIndexPromiseRef.current = null
         passPlayedRef.current.clear()
         reshuffled = true
@@ -2178,7 +2294,7 @@ export function useStation(
         segueToSong(nextIndex, nextCount)
       }
     },
-    [findPlayableIndex, playBackgroundLiner, segueToSong],
+    [discardBreaks, findPlayableIndex, playBackgroundLiner, segueToSong],
   )
 
   useEffect(() => {
@@ -2186,8 +2302,7 @@ export function useStation(
   }, [advance])
 
   useEffect(() => {
-    // A host switch drops cached takes even when the playlist stays the same.
-    // Rewarm the upcoming transition when switching to Paul mid-song.
+    // A profile or city change can drop a warm plan without changing songs.
     const due = dj.id === 'sir-paul' && songsSinceBreakRef.current >= breakEvery
     if ((!listenerRequests.length && !due) || phaseRef.current !== 'song' || !tracksRef.current.length) return
     const timer = window.setTimeout(() => {
@@ -2197,16 +2312,51 @@ export function useStation(
           nextIndexPromiseRef.current ||
           findPlayableIndex((fromIndex + 1) % Math.max(1, tracksRef.current.length))
         const resolvedIndex = await nextIndex
-        requestBreak(resolvedIndex, resolveKind(), fromIndex)
+        if (fromIndex === indexRef.current && phaseRef.current === 'song') warmTransition(resolvedIndex, fromIndex)
       })()
     }, 300)
     return () => window.clearTimeout(timer)
-  }, [findPlayableIndex, listenerRequests, requestBreak, resolveKind, dj.id, breakEvery])
+  }, [findPlayableIndex, listenerRequests, warmTransition, dj.id, breakEvery, context.city])
+
+  useEffect(() => {
+    if (mode !== 'song') return
+    const refresh = async () => {
+      const pending = nextIndexPromiseRef.current
+      if (!pending || !navigator.onLine) return
+      const next = await pending
+      if (pending !== nextIndexPromiseRef.current || phaseRef.current !== 'song' || stopRef.current) return
+      const nextTrack = tracksRef.current[next]
+      if (!nextTrack) return
+      bufferNext(nextTrack)
+      if (songsSinceBreakRef.current >= breakEveryRef.current ||
+          listenerRequestsRef.current.some(request => request.audioUrl)) {
+        warmTransition(next, indexRef.current)
+      }
+    }
+    const reconnect = () => {
+      if (phaseRef.current !== 'song' || stopRef.current) return
+      const audio = songRef.current
+      if (audio?.error && audio.src) {
+        const position = audio.currentTime
+        audio.load()
+        if (position > 0) audio.currentTime = position
+        audio.play().then(() => setStatus('On air')).catch(() => undefined)
+      }
+      void refresh()
+    }
+    window.addEventListener('online', reconnect)
+    // A brief cellular drop may never trigger an online event. Retry an
+    // evicted plan once during the song. Ready and in-flight work dedupes.
+    const retry = window.setTimeout(refresh, 20000)
+    return () => {
+      window.removeEventListener('online', reconnect)
+      window.clearTimeout(retry)
+    }
+  }, [bufferNext, currentIndex, mode, warmTransition])
 
   // Self-healing watchdog: mobile browsers reject play() or stall streams
   // after interruptions (screen lock, phone calls, flaky cell data). Retry
   // paused audio that should be playing, and skip tracks that stop advancing.
-  const stallRef = useRef({ time: 0, at: 0 })
   useEffect(() => {
     const interval = window.setInterval(() => {
       if (stopRef.current) return
@@ -2218,6 +2368,7 @@ export function useStation(
       if (phase === 'song') {
         const audio = songRef.current
         if (!audio?.src) return
+        if (!navigator.onLine && audio.error) return
         if (audio.paused && !audio.ended) {
           // Not a stall: restart the clock so time spent paused never counts.
           stallRef.current = { time: audio.currentTime, at: 0 }
@@ -2229,12 +2380,11 @@ export function useStation(
         // past zero is still caught.
         if (!stallRef.current.at || Math.abs(audio.currentTime - stallRef.current.time) > 0.5) {
           stallRef.current = { time: audio.currentTime, at: now }
-        } else if (now - stallRef.current.at > 45000) {
-          // The stream has been frozen for 45 seconds; move the show along.
+        } else if (now - stallRef.current.at > ((nextSongRef.current?.readyState ?? 0) >= 3 ? 8000 : 45000)) {
+          // Move on sooner if the queued song can play. Losing reception
+          // does not mean a file should be blacklisted for the entire drive.
+          if (!navigator.onLine && (nextSongRef.current?.readyState ?? 0) < 3) return
           stallRef.current = { time: 0, at: 0 }
-          if (tracksRef.current[indexRef.current]?.id) {
-            badTracksRef.current.add(tracksRef.current[indexRef.current].id)
-          }
           advanceRef.current(indexRef.current, countRef.current, false)
         }
       } else {
@@ -2319,7 +2469,8 @@ export function useStation(
     // to bridge between songs once the screen is locked.
     void prepareBackgroundLiners()
     // Load the transition-bed manifest so the first produced break is instant.
-    void loadSfxManifest()
+    if (djRef.current.id === 'sir-paul') void warmSfx(resolveKind())
+    else void loadSfxManifest()
     // Unlock the SFX element inside the user gesture for mobile autoplay.
     if (!sfxRef.current) {
       sfxRef.current = new Audio()
@@ -2343,6 +2494,10 @@ export function useStation(
     breakAudio.src = silentAudioUrl
     breakAudio.play().catch(() => undefined)
     const songAudio = getSongAudio()
+    // Unlock both alternating elements during the same mobile gesture.
+    const spare = nextSongRef.current ??= new Audio()
+    spare.src = silentAudioUrl
+    spare.play().catch(() => undefined)
     const track = tracksRef.current[indexRef.current]
     if (track) {
       songAudio.loop = true
@@ -2372,7 +2527,7 @@ export function useStation(
       if (stopRef.current || run !== runRef.current) return
       indexRef.current = startIndex
       setCurrentIndex(startIndex)
-      playBreakThenSong(startIndex, 0)
+      playBreakThenSong(startIndex, 0, undefined, 'opening')
     })()
   }, [
     ensureAudioGraph,
@@ -2380,6 +2535,8 @@ export function useStation(
     getBreakAudio,
     getSongAudio,
     loadSfxManifest,
+    resolveKind,
+    warmSfx,
     playBreakThenSong,
     prepareBackgroundLiners,
     requestStandbyLiner,
@@ -2417,8 +2574,7 @@ export function useStation(
 
   const skip = useCallback(() => {
     if (!tracksRef.current.length) return
-    // A second tap while Paul is getting ready bypasses the wait. The
-    // interrupted script belongs to this song and must never start later.
+    // Skip can bypass a cold opener as well.
     if (phaseRef.current === 'loading' && djRef.current.id === 'sir-paul') {
       interrupt()
       stopRef.current = false
@@ -2427,25 +2583,38 @@ export function useStation(
       segueToSong(indexRef.current, countRef.current)
       return
     }
-    const previousIndex = phaseRef.current === 'song' && djRef.current.id !== 'sir-paul'
-      ? indexRef.current : undefined
-    interrupt()
-    const run = runRef.current
-    const nextCount = countRef.current + 1
-    countRef.current = nextCount
-    setPlayCount(nextCount)
-    stopRef.current = false
+    const playing = phaseRef.current === 'song' && !stopRef.current
+    const previousIndex = playing && djRef.current.id !== 'sir-paul' ? indexRef.current : undefined
+    const controller = new AbortController()
+    queuedSkip.current?.abort()
+    queuedSkip.current = controller
     void (async () => {
-      // Honor a cued request (or the already-verified natural next track).
-      const pending = nextIndexPromiseRef.current
+      // Resolve the same successor we prepared. Keep the old track playing
+      // through any remaining network work and cancel on pause or a new cue.
+      if (playing && (nextSongRef.current?.readyState ?? 0) < 3) setStatus('Buffering next song')
+      const nextIndex = await (nextIndexPromiseRef.current ??
+        findPlayableIndex((indexRef.current + 1) % tracksRef.current.length, new Set(), true))
+      if (controller.signal.aborted) return
+      if (playing && !singlePlayerRef.current) {
+        const next = bufferNext(tracksRef.current[nextIndex])
+        await waitForMusic(next, controller.signal)
+        if (controller.signal.aborted) return
+        if (next.readyState < 3 && (!navigator.onLine || next.error || next.networkState === 2)) {
+          queuedSkip.current = null
+          setStatus('Next song unavailable · keeping this one on air')
+          return
+        }
+      }
+      queuedSkip.current = null
+      interrupt()
+      stopRef.current = false
+      const nextCount = countRef.current + 1
+      countRef.current = nextCount
+      setPlayCount(nextCount)
       nextIndexPromiseRef.current = null
-      const nextIndex = pending
-        ? await pending
-        : await findPlayableIndex((indexRef.current + 1) % Math.max(1, tracksRef.current.length))
-      if (stopRef.current || run !== runRef.current) return
-      playBreakThenSong(nextIndex, nextCount, previousIndex)
+      playBreakThenSong(nextIndex, nextCount, previousIndex, 'manual')
     })()
-  }, [findPlayableIndex, interrupt, playBreakThenSong, segueToSong])
+  }, [bufferNext, findPlayableIndex, interrupt, playBreakThenSong, segueToSong])
 
   const playTrack = useCallback(
     (index: number) => {
@@ -2465,7 +2634,8 @@ export function useStation(
       countRef.current = nextCount
       setPlayCount(nextCount)
       stopRef.current = false
-      playBreakThenSong(index, nextCount, previousIndex)
+      nextIndexPromiseRef.current = null
+      playBreakThenSong(index, nextCount, previousIndex, 'manual')
     },
     [interrupt, mode, playBreakThenSong],
   )
@@ -2487,7 +2657,9 @@ export function useStation(
     stopRef.current = true
     interrupt()
     keepAliveRef.current?.pause()
-    preloadRef.current.clear()
+    discardBreaks()
+    nextSongRef.current?.removeAttribute('src')
+    nextSongRef.current?.load()
     goodTracksRef.current.clear()
     badTracksRef.current.clear()
     passPlayedRef.current.clear()
@@ -2503,7 +2675,7 @@ export function useStation(
     setCurrentIndex(0)
     setPlannedNextIndex(next.length > 1 ? 1 : null)
     setProgress({ time: 0, duration: 0 })
-  }, [interrupt])
+  }, [discardBreaks, interrupt])
 
   const pauseRef = useRef(pause)
   const resumeRef = useRef(resume)
@@ -2541,6 +2713,8 @@ export function useStation(
       interrupt()
       keepAliveRef.current?.pause()
       sfxRef.current?.pause()
+      nextSongRef.current?.removeAttribute('src')
+      nextSongRef.current?.load()
       audioCtxRef.current?.close().catch(() => undefined)
     }
   }, [interrupt])
@@ -2551,10 +2725,12 @@ export function useStation(
     const index = tracksRef.current.findIndex((track) => track.id === trackId)
     if (index < 0) return false
     cueVersionRef.current += 1
+    queuedSkip.current?.abort()
+    bufferNext(tracksRef.current[index])
     nextIndexPromiseRef.current = Promise.resolve(index)
     setPlannedNextIndex(index)
     return true
-  }, [])
+  }, [bufferNext])
 
   const isOnAir = mode === 'break' || mode === 'song' || mode === 'loading'
 
