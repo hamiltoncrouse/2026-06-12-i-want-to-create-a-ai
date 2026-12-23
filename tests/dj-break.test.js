@@ -77,6 +77,42 @@ test('Sir Paul routes through Astra and keeps the current call when using the st
   assert.equal(res.body.writerModel, 'gpt-6.1-sol')
 })
 
+test('Paul reads the second and fifth ads solo. The others keep the announcer.', async () => {
+  process.env.OPENAI_API_KEY = 'test-only'
+  const produced = ['imaging', 'dj', 'imaging']
+  const expected = [produced, ['dj'], produced, produced, ['dj'], produced]
+  const prompts = []
+  globalThis.fetch = async (_, options) => {
+    const { instructions } = JSON.parse(options.body)
+    prompts.push(instructions)
+    const roles = instructions.includes('live sponsor read') ? ['dj'] : produced
+    return Response.json({ output_text: JSON.stringify({ kind: 'commercial',
+      segments: roles.map(speaker => ({ speaker, text: 'A word from our shop.' })),
+    }) })
+  }
+  for (const [commercialCount, roles] of expected.entries()) {
+    const res = response()
+    const body = { dj: { id: 'sir-paul' }, kind: 'commercial', continuity: { commercialCount } }
+    await handler({ method: 'POST', body }, res)
+    assert.equal(res.body.source, 'openai')
+    assert.deepEqual(res.body.segments.map(s => s.speaker), roles)
+    assert.equal(prompts[commercialCount].includes('imaging, dj, imaging'), roles === produced)
+  }
+})
+
+test('a stray announcer cannot turn a solo read into a produced ad, even on fallback', async () => {
+  process.env.OPENAI_API_KEY = 'test-only'
+  globalThis.fetch = async () => Response.json({ output_text: JSON.stringify({
+    kind: 'commercial', segments: [{ speaker: 'imaging', text: 'Try this.' }],
+  }) })
+  const res = response()
+  const body = { dj: { id: 'sir-paul' }, kind: 'commercial', continuity: { commercialCount: 1 } }
+  await handler({ method: 'POST', body }, res)
+  assert.equal(res.body.source, 'fallback')
+  assert.deepEqual(res.body.segments.map(s => s.speaker), ['dj'])
+  assert.equal(res.body.script, res.body.segments[0].text)
+})
+
 test('Paul cannot know about Maureen or her book before she speaks', async () => {
   process.env.OPENAI_API_KEY = 'test-only'
   const segments = [

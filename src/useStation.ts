@@ -674,7 +674,7 @@ export function useStation(
     } else if (speaker === 'imaging') {
       fx.dry.gain.value = 1.05
       fx.phone.gain.value = 0
-      fx.echo.gain.value = 0.5
+      fx.echo.gain.value = djRef.current.id === 'sir-paul' ? 0 : 0.5
       fx.output.gain.value = 1
       fx.presence.gain.value = 5
       fx.air.gain.value = 3
@@ -1098,9 +1098,12 @@ export function useStation(
       // Open the transition with a produced sound effect, whatever voice
       // follows. Prefer a pre-generated ElevenLabs bed; if none is available,
       // bumpers still get the synth stinger so the imaging never falls flat.
-      const hasProducedCue = djRef.current.id === 'sir-paul' &&
-        (plan.kind === 'caller' || plan.kind === 'commercial') && voiced.some(take => take.speaker === 'spot')
-      const sfxCategory = !hasProducedCue && breakSfxCategory[plan.kind]
+      const paulCommercial = djRef.current.id === 'sir-paul' && plan.kind === 'commercial'
+      const liveRead = paulCommercial && voiced.length === 1 && voiced[0].speaker === 'dj'
+      const hasRing = djRef.current.id === 'sir-paul' && plan.kind === 'caller' &&
+        voiced.some(take => take.speaker === 'spot')
+      // The produced ads have their own cue. Paul reads solo from a clean mic.
+      const sfxCategory = !paulCommercial && !hasRing && breakSfxCategory[plan.kind]
       const playedSfx = !playedJingle && sfxCategory ? await playSfx(sfxCategory) : false
       if (!playedSfx && plan.kind === 'bumper') {
         playStinger()
@@ -1143,7 +1146,7 @@ export function useStation(
         setVoiceEffect(speaker)
         const isLast = i === voiced.length - 1
         const started = speaker === 'spot' ? () => { if (requestId) onRecording?.(requestId) } : onStarted
-        const played = await playAudioUrl(audioUrl as string, isLast ? onNearEnd : undefined, started)
+        const played = await playAudioUrl(audioUrl as string, isLast && !liveRead ? onNearEnd : undefined, started)
         if (!played && paulCall) break
       }
       setVoiceEffect('dj')
@@ -1588,7 +1591,8 @@ export function useStation(
 
         if (kind === 'caller') {
           segments = callSegments(segments, activeDj.id, queuedCall)
-        } else if (activeDj.id === 'sir-paul' && kind === 'commercial') {
+        } else if (activeDj.id === 'sir-paul' && kind === 'commercial' &&
+                   segments.some(take => take.speaker === 'imaging')) {
           segments.unshift({ speaker: 'spot', text: '', audioUrl: '/audio/word-spot.mp3' })
         }
       }

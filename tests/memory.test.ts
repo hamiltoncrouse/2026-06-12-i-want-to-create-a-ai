@@ -4,6 +4,20 @@ import { createStationMemory, matchesBackgroundBreak, createDjProfileChangeDetec
 import type { BreakPlan } from '../src/types.ts'
 const plan: BreakPlan = { kind: 'songTalk', title: 'Test', script: 'Hello friend.', tease: '', source: 'openai', broadcastId: 'one', usedFactIds: ['fact-1'], usedAnecdoteIds: ['life-1'], showNote: 'An actual aired note' }
 const map = () => { const data = new Map<string, string>(); return { getItem: (k: string) => data.get(k) || null, setItem: (k: string, v: string) => { data.set(k, v) }, removeItem: (k: string) => { data.delete(k) } } }
+test('commercial rotation counts an aired ad once across takes and reloads', () => {
+  const storage = map()
+  storage.setItem('airbreak-memory-v1:sir-paul', JSON.stringify({ version: 1, updatedAt: Date.now(), airedCount: 10 }))
+  const memory = createStationMemory(() => storage)
+  assert.equal(memory.read('sir-paul').commercialCount, 0)
+  const ad = { ...plan, kind: 'commercial' as const }
+  memory.record('sir-paul', ad)
+  memory.record('sir-paul', ad)
+  memory.record('sir-paul', { ...plan, broadcastId: 'two' })
+  const reloaded = createStationMemory(() => storage)
+  assert.equal(reloaded.read('sir-paul').commercialCount, 1)
+  assert.equal(reloaded.read('dex').commercialCount, 0)
+  assert.equal(reloaded.read('sir-paul').airedCount, 12)
+})
 test('renewed shows and reloads retain per-DJ history, deduplicated on playback callbacks', () => {
   const storage = map(), memory = createStationMemory(() => storage)
   memory.record('dex', plan); memory.record('dex', plan)

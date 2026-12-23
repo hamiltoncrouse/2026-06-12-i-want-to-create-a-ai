@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { paulDirection, paulPickup, paulWriter, validPaulCall } from '../lib/sir-paul.js'
+import { paulDirection, paulLiveReadDue, paulPickup, paulWriter, validPaulCall } from '../lib/sir-paul.js'
 import { preparePatter, patterInstructions, compilePatter } from '../lib/patter-editor.js'
 import { deliveryInstructions, constrainBreakDelivery } from '../lib/character-delivery.js'
 import { usesAudioTags } from '../lib/voice-config.js'
@@ -296,6 +296,17 @@ function fallbackBreak(body) {
     }
   }
 
+  if (kind === 'commercial' && dj.id === 'sir-paul' && !coHost && !body.listenerCall) {
+    const segments = paulLiveReadDue(body.continuity?.commercialCount)
+      ? [{ speaker: 'dj', text: "A word for Penny Lane Pocket Repairs. They'll put a proper lining in your jacket. They've just returned three guitar picks and a key to a flat I left in nineteen sixty-four." }]
+      : [
+          { speaker: 'imaging', text: 'At Mersey Mends, we shorten trousers while you wait.' },
+          { speaker: 'dj', text: 'Any chance you could make me a bit taller?' },
+          { speaker: 'imaging', text: 'We did offer you the heels, Paul.' },
+        ]
+    return { kind, title: 'Local sponsor', tease, source: 'fallback', segments, script: segments.map(s => s.text).join(' ') }
+  }
+
   const sponsor =
     kind === 'commercial'
       ? 'This hour is brought to you by fictional sponsor Needle Drop Coffee, keeping the control room awake.'
@@ -486,6 +497,8 @@ export default async function handler(req, res) {
       : null
   const isPaul = body.dj?.id === 'sir-paul'
   const paulShow = isPaul && !venue && !coHost && !body.listenerCall
+  const paulAd = paulShow && kind === 'commercial'
+  const solo = paulAd && paulLiveReadDue(body.continuity?.commercialCount)
   const activeKindNotes = venue ? venueKindNotes : kindNotes
   const activeReporterRoles = venue ? venueReporterRoles : reporterRoles
   const recentScripts = stringArray(
@@ -539,7 +552,7 @@ export default async function handler(req, res) {
     coHost
       ? 'This is a TWO-HOST show. The lead host is dj.name (speaker "dj"); the co-host is dj.coHost.name (speaker "cohost"), whose personality is dj.coHost.style. Write a real conversation, not two people taking turns reading lines: each line reacts to the one before it. They answer, contradict, interrupt and needle each other, use first names, step on each other, and trail off. Four to six short segments; do not always start with the lead host or alternate perfectly. For bumper/imaging breaks keep a single "imaging" segment; for newsWeather either host can toss to the reporter and the other can react.'
       : '',
-    paulShow ? paulDirection(kind, recentScripts) : `This is a "${kind}" break. ${activeKindNotes[kind]}`,
+    paulShow ? paulDirection(kind, recentScripts, solo) : `This is a "${kind}" break. ${activeKindNotes[kind]}`,
     pickup ? 'Phone exception to the opening rules: the first dj line is pickup verbatim. Paul knows nothing about this caller until they speak.' : '',
     !paulShow && kind === 'newsWeather' ? `For this break the reporter segment is ${reporterRole}.` : '',
     !paulShow && isTalk ? `Shape of this break: ${shape.text}.` : '',
@@ -647,6 +660,11 @@ export default async function handler(req, res) {
       if (pickup && draft.segments?.[0]?.speaker === 'dj') draft.segments[0].text = pickup
       const plan = constrainBreakDelivery(compilePatter(draft, body, patter), body, usesAudioTags())
       if (pickup && (plan.kind !== 'caller' || !validPaulCall(plan.segments, Boolean(body.listenerCall)))) continue
+      if (paulAd) {
+        const roles = solo ? ['dj'] : ['imaging', 'dj', 'imaging']
+        if (plan.kind !== kind || plan.segments.length !== roles.length ||
+            plan.segments.some((take, i) => take.speaker !== roles[i] || !take.text.trim())) continue
+      }
       if (isPaul && !plan.segments.length) continue
       res.status(200).json({ ...plan, source: 'openai', writerModel: model, broadcastId: randomUUID() })
       return
