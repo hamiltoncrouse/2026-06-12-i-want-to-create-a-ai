@@ -3,6 +3,7 @@ import { spokenStationId } from '../lib/station-id.js'
 import { paulCast } from '../lib/sir-paul.js'
 import { elevenModel, voiceProvider, stripAudioTags } from '../lib/voice-config.js'
 
+export const maxDuration = 60
 const TTS_TIMEOUT_MS = 25000
 
 const voices = new Set([
@@ -252,6 +253,18 @@ export default async function handler(req, res) {
       return
     }
 
+    if (djId === 'sir-paul') {
+      try {
+        const { broadcastTake } = await import('../lib/broadcast-audio.js')
+        const take = await broadcastTake(audio, speaker)
+        res.setHeader('X-Voice-Envelope', take.envelope)
+        res.setHeader('X-Voice-Processing', 'word-v1')
+        audio = take.audio
+      } catch {
+        // Keep the original take and let the foreground mixer handle it.
+        console.warn('WORD mastering unavailable, using the original voice take')
+      }
+    }
     res.setHeader('Content-Type', 'audio/mpeg')
     res.setHeader('Cache-Control', 'no-store')
     // Diagnostic: which TTS provider actually produced this audio. Lets us tell

@@ -1,5 +1,7 @@
 import { spokenStationId } from '../lib/station-id.js'
 import { completeTakes, playLockedBreak } from './lockedBreak'
+import { duckForSpeech, readEnvelope, speechLevel } from './speechLevels'
+import { measureTrackLevel, trackLevel } from './trackLevels'
 import { openingBreak, prepareTransition, previousForBreak, readyBreak, recordTakes, waitForMusic } from './breakPreparation'
 import { callSegments } from './callSegments'
 import { createPaulShow, isPaulShow, queuedForBreak, slotKind, type Contest } from './paulShow'
@@ -268,6 +270,9 @@ export function useStation(
   const singlePlayerRef = useRef(false)
   const queuedSkip = useRef<AbortController | null>(null)
   const breakRef = useRef<HTMLAudioElement | null>(null)
+  const fxAudioRef = useRef<HTMLAudioElement | null>(null)
+  const directAudioRef = useRef<HTMLAudioElement | null>(null)
+  const envelopeRef = useRef<Uint8Array | undefined>(undefined)
   const sfxRef = useRef<HTMLAudioElement | null>(null)
   // A silent loop that runs for the whole on-air session. Phones freeze a
   // backgrounded page the instant no audio is playing — even the millisecond
@@ -320,6 +325,9 @@ export function useStation(
   const breakEveryRef = useRef(breakEvery)
   const masterRef = useRef(1)
   const duckRef = useRef(1)
+  const musicLevel = useRef(1)
+  const musicUrl = useRef('')
+  const measuring = useRef(new Map<string, AbortController>())
   const rampRef = useRef<number | null>(null)
   const rampTargetRef = useRef(1)
   const memoryStore = useRef(createStationMemory(() => window.localStorage))
@@ -448,23 +456,54 @@ export function useStation(
     return songRef.current
   }, [])
 
-  const getBreakAudio = useCallback(() => {
-    if (!breakRef.current) {
-      const audio = new Audio()
-      audio.preload = 'auto'
-      breakRef.current = audio
+  // Never attach the mastered player to an AudioContext. A lock in the
+  // middle of a sentence can suspend the graph even with the element playing.
+  const getBreakAudio = useCallback((direct = false) => {
+    const ref = direct ? directAudioRef : fxAudioRef
+    if (!ref.current) {
+      ref.current = new Audio()
+      ref.current.preload = 'auto'
     }
-    return breakRef.current
+    return ref.current
+  }, [])
+
+  const micLevel = useCallback(() => {
+    const audio = breakRef.current
+    const levels = envelopeRef.current
+    if (audio && levels && !audio.paused) return speechLevel(levels, audio.currentTime)
   }, [])
 
   const applyVolumes = useCallback(() => {
     if (songRef.current) {
-      songRef.current.volume = Math.min(1, Math.max(0, duckRef.current * masterRef.current))
+      const song = songRef.current
+      song.volume = song.loop ? 0 : Math.min(1, Math.max(0, duckRef.current * musicLevel.current * masterRef.current))
     }
     if (breakRef.current && !breakRef.current.loop) {
       breakRef.current.volume = masterRef.current
     }
   }, [])
+
+  // Never delay a handoff for level analysis. Keep only the current song
+  // and its successor in flight, even after repeated skips.
+  const prepareLevel = useCallback((track?: Track) => {
+    if (!track || measuring.current.has(track.url)) return
+    for (const [url, job] of measuring.current) {
+      if (url !== musicUrl.current) {
+        job.abort()
+        measuring.current.delete(url)
+      }
+    }
+    const job = new AbortController()
+    measuring.current.set(track.url, job)
+    void measureTrackLevel(track, job.signal).then(level => {
+      if (!job.signal.aborted && musicUrl.current === track.url && musicLevel.current !== level) {
+        musicLevel.current = level
+        applyVolumes()
+      }
+    }).finally(() => {
+      if (measuring.current.get(track.url) === job) measuring.current.delete(track.url)
+    })
+  }, [applyVolumes])
 
   const setVolume = useCallback(
     (value: number) => {
@@ -489,7 +528,10 @@ export function useStation(
     rampRef.current = null
     window.speechSynthesis?.cancel()
     sfxRef.current?.pause()
-    breakRef.current?.pause()
+    fxAudioRef.current?.pause()
+    directAudioRef.current?.pause()
+    breakRef.current = null
+    envelopeRef.current = undefined
     songRef.current?.pause()
     for (const source of activeSourcesRef.current) {
       try {
@@ -526,6 +568,27 @@ export function useStation(
     [applyVolumes],
   )
 
+  // Share the ramp slot so Skip, Pause, a listener recording, screen lock
+  // and the final swell can each take over without leaving a second timer.
+  const rideSpeech = useCallback(() => {
+    if (!envelopeRef.current || document.hidden) return
+    if (rampRef.current) cancelAnimationFrame(rampRef.current)
+    rampTargetRef.current = DUCK_LEVEL
+    let last = performance.now()
+    const update = (now: number) => {
+      const level = micLevel()
+      if (level === undefined) {
+        rampRef.current = null
+        return
+      }
+      duckRef.current = duckForSpeech(duckRef.current, level, Math.max(0, now - last))
+      last = now
+      applyVolumes()
+      rampRef.current = requestAnimationFrame(update)
+    }
+    rampRef.current = requestAnimationFrame(update)
+  }, [applyVolumes, micLevel])
+
   // Pull the music way down while the listener records a call, so they can
   // talk over it and the mic isn't fighting the speakers. Restores only when
   // a song is playing (a break manages its own ducking).
@@ -538,7 +601,7 @@ export function useStation(
   )
 
   const ensureAudioGraph = useCallback(() => {
-    // Route the voice element through Web Audio: a dry path, a phone-line path
+    // Route unmastered takes through Web Audio with a dry path, a phone-line path
     // (band-passed with a presence peak) for callers and remote reporters, and
     // a slap-echo path for station imaging. Voice audio is always a local
     // blob, so piping it through Web Audio is CORS-safe.
@@ -979,12 +1042,14 @@ export function useStation(
   }, [])
 
   const playAudioUrl = useCallback(
-    (url: string, onNearEnd?: () => void, onStarted?: () => void) => {
+    (url: string, onNearEnd?: () => void, onStarted?: () => void, take?: BreakSegment) => {
       return new Promise<boolean>((resolve) => {
-        const audio = getBreakAudio()
+        const audio = getBreakAudio(take?.mastered)
+        breakRef.current = audio
+        envelopeRef.current = take?.envelope
         // Mobile browsers suspend the Web Audio context on screen lock; wake
         // it up so the voice is audible, not silently routed into a dead graph.
-        audioCtxRef.current?.resume().catch(() => undefined)
+        if (!take?.mastered) audioCtxRef.current?.resume().catch(() => undefined)
         let started = false
         audio.onplaying = () => {
           audio.onplaying = null
@@ -997,7 +1062,7 @@ export function useStation(
           const remaining = audio.duration - audio.currentTime
           if (started && Number.isFinite(remaining) && remaining <= TALKUP_OVERLAP_S) {
             audio.ontimeupdate = null
-            onNearEnd?.()
+            if (!take?.mastered || !document.hidden) onNearEnd?.()
           }
         }
         audio.loop = false
@@ -1189,7 +1254,7 @@ export function useStation(
         // Play a run of back-to-back pre-recorded spot assets gaplessly (the
         // phone ring straight into the recorded voice) instead of swapping the
         // <audio> source between them, which leaves an audible gap.
-        if (!paulCall && voiced[i].speaker === 'spot') {
+        if (djRef.current.id !== 'sir-paul' && voiced[i].speaker === 'spot') {
           let j = i
           while (j + 1 < voiced.length && voiced[j + 1].speaker === 'spot') j++
           setVoiceEffect('spot')
@@ -1199,13 +1264,14 @@ export function useStation(
           i = j
           continue
         }
-        // Paul's ring and recording are separate turns. Use the same element
-        // as the dialogue so a failed take can't leave Paul answering silence.
+        // WORD's ring, listener recording and commercial cue take separate
+        // turns on the direct player, just like the dialogue.
         const { speaker, requestId, audioUrl } = voiced[i]
         setVoiceEffect(speaker)
         const isLast = i === voiced.length - 1
         const started = speaker === 'spot' ? () => { if (requestId) onRecording?.(requestId) } : onStarted
-        const played = await playAudioUrl(audioUrl as string, isLast && !liveRead && !plan.feature ? onNearEnd : undefined, started)
+        const played = await playAudioUrl(audioUrl as string, isLast && !liveRead && !plan.feature ? onNearEnd : undefined, started, voiced[i])
+        if (isStale()) return
         if (!played && paulCall) break
       }
       setVoiceEffect('dj')
@@ -1702,6 +1768,8 @@ export function useStation(
         activeDj.id === 'sir-paul',
         async (segment) => {
           if (segment.audioUrl) {
+            // WORD cues and listener recordings are ready-to-play assets.
+            if (activeDj.id === 'sir-paul' && segment.speaker === 'spot') segment.mastered = true
             // Pre-recorded assets (ring, guest spot) point at a static file.
             // Preload them into an in-memory blob so playback at the transition
             // can't lose a network race and get silently skipped.
@@ -1769,7 +1837,11 @@ export function useStation(
           })
           if (voiceResponse.ok && voiceResponse.headers.get('content-type')?.includes('audio')) {
             const blob = await voiceResponse.blob()
-            if (blob.size) segment.audioUrl = URL.createObjectURL(blob)
+            if (blob.size) {
+              segment.audioUrl = URL.createObjectURL(blob)
+              segment.mastered = voiceResponse.headers.get('X-Voice-Processing') === 'word-v1'
+              segment.envelope = segment.mastered ? readEnvelope(voiceResponse.headers.get('X-Voice-Envelope')) : undefined
+            }
           }
         },
       )
@@ -1889,6 +1961,7 @@ export function useStation(
         const nextIndex = await promise
         if (nextIndexPromiseRef.current !== promise) return
         setPlannedNextIndex(nextIndex)
+        prepareLevel(tracksRef.current[nextIndex])
         // Use the same probed/steered successor that advance() will play.
         // Guessing index + 1 produces a stale custom break when that track is
         // unavailable or steering chooses another song.
@@ -1910,7 +1983,7 @@ export function useStation(
         }
       })()
     },
-    [findPlayableIndex, findPlayableSequence, warmTransition, prepareBackgroundBreak],
+    [findPlayableIndex, findPlayableSequence, warmTransition, prepareBackgroundBreak, prepareLevel],
   )
 
   const updateMediaSession = useCallback((track: Track) => {
@@ -1970,6 +2043,8 @@ export function useStation(
         })
       }
       audio.loop = false
+      musicUrl.current = track.url
+      musicLevel.current = trackLevel(track)
       duckRef.current = duck
       applyVolumes()
       if (audio.getAttribute('src') !== track.url || audio.error) {
@@ -2018,7 +2093,8 @@ export function useStation(
         songRef.current = old
         audio = old
         audio.src = track.url
-        audio.volume = duckRef.current * masterRef.current
+        audio.loop = false
+        applyVolumes()
         audio.play().catch(() => setStatus('Tap play to enable audio'))
       })
       try {
@@ -2069,7 +2145,8 @@ export function useStation(
       audio.onended = goNext
       audio.onerror = goNext
       audio.loop = false
-      duckRef.current = 1
+      musicUrl.current = ''
+      duckRef.current = musicLevel.current = 1
       applyVolumes()
       audio.src = url
       audio.load()
@@ -2165,6 +2242,7 @@ export function useStation(
       phaseRef.current = 'break'
       setMode('break')
       setStatus('On the mic')
+      musicUrl.current = ''
       setNowScript(breakPlan.script)
       indexRef.current = index
       setCurrentIndex(index)
@@ -2172,13 +2250,15 @@ export function useStation(
 
       if ((paul || action === 'manual') && document.hidden) {
         lockedBreakRef.current = true
-        duckRef.current = 1
+        duckRef.current = musicLevel.current = 1
+        const audio = getSongAudio()
+        audio.loop = false
         applyVolumes()
-        playLockedBreak(getSongAudio(), completeTakes(breakPlan), () => !stale(), onVoice, rollMusic, onRecording)
+        playLockedBreak(audio, completeTakes(breakPlan), () => !stale(), onVoice, rollMusic, onRecording)
         return
       }
 
-      // The DJ speaks dry; the song fades in under the last seconds of the talk.
+      // The song fades in under the last seconds of the talk.
       let songStarted = false
       const startSongUnder = () => {
         if (songStarted || stale()) return
@@ -2201,7 +2281,14 @@ export function useStation(
         bed.load()
       }
       bed.play().catch(() => undefined)
-      await playPlanAudio(breakPlan, startSongUnder, onVoice, stale, onRecording, action === 'manual')
+      await playPlanAudio(breakPlan, () => {
+        if (songStarted || stale()) return
+        // Some phones reserve element volume for hardware controls.
+        // Avoid playing a full-volume record over Paul's last sentence.
+        if (paul && (document.hidden || bed.volume !== 0)) return
+        startSongUnder()
+        rideSpeech()
+      }, onVoice, stale, onRecording, action === 'manual')
       if (stale()) return
 
       startSongUnder()
@@ -2210,7 +2297,7 @@ export function useStation(
       setStatus('On air')
       rampDuck(1, SWELL_MS)
     },
-    [applyVolumes, beginSong, getSongAudio, playPlanAudio, prepareNext, rampDuck, requestBreakForAir, resolveKind, rememberAired, segueToSong],
+    [applyVolumes, beginSong, getSongAudio, playPlanAudio, prepareNext, rampDuck, requestBreakForAir, resolveKind, rememberAired, rideSpeech, segueToSong],
   )
 
   useEffect(() => {
@@ -2260,6 +2347,7 @@ export function useStation(
       }
       // A skip or pause while the next track was being verified wins.
       if (stopRef.current || run !== runRef.current) return
+      if (!pending) prepareLevel(tracksRef.current[nextIndex])
       // Sir Paul uses the same scheduled plan on both sides of screen lock.
       // Other stations keep their separate single-voice background bridges.
       // A queued call jumps the break cadence: the caller goes on the air at
@@ -2297,7 +2385,7 @@ export function useStation(
         segueToSong(nextIndex, nextCount)
       }
     },
-    [discardBreaks, findPlayableIndex, playBackgroundLiner, segueToSong],
+    [discardBreaks, findPlayableIndex, playBackgroundLiner, prepareLevel, segueToSong],
   )
 
   useEffect(() => {
@@ -2490,12 +2578,14 @@ export function useStation(
     }
     keepAliveRef.current.src = silentAudioUrl
     keepAliveRef.current.play().catch(() => undefined)
-    // Prime both elements inside the user gesture so later src swaps autoplay.
-    const breakAudio = getBreakAudio()
-    breakAudio.loop = true
-    breakAudio.volume = 0
-    breakAudio.src = silentAudioUrl
-    breakAudio.play().catch(() => undefined)
+    // Prime both voice paths inside the user gesture for mobile autoplay.
+    for (const direct of [false, true]) {
+      const breakAudio = getBreakAudio(direct)
+      breakAudio.loop = false
+      breakAudio.volume = 0
+      breakAudio.src = silentAudioUrl
+      breakAudio.play().catch(() => undefined)
+    }
     const songAudio = getSongAudio()
     // Unlock both alternating elements during the same mobile gesture.
     const spare = nextSongRef.current ??= new Audio()
@@ -2505,7 +2595,7 @@ export function useStation(
     if (track) {
       songAudio.loop = true
       songAudio.volume = 0
-      songAudio.src = track.url
+      songAudio.src = songAudio.volume === 0 ? track.url : silentAudioUrl
       songAudio.play().catch(() => undefined)
     }
     stopRef.current = false
@@ -2528,6 +2618,7 @@ export function useStation(
     void (async () => {
       const startIndex = await findPlayableIndex(indexRef.current)
       if (stopRef.current || run !== runRef.current) return
+      prepareLevel(tracksRef.current[startIndex])
       indexRef.current = startIndex
       setCurrentIndex(startIndex)
       playBreakThenSong(startIndex, 0, undefined, 'opening')
@@ -2535,6 +2626,7 @@ export function useStation(
   }, [
     ensureAudioGraph,
     findPlayableIndex,
+    prepareLevel,
     getBreakAudio,
     getSongAudio,
     loadSfxManifest,
@@ -2638,9 +2730,10 @@ export function useStation(
       setPlayCount(nextCount)
       stopRef.current = false
       nextIndexPromiseRef.current = null
+      prepareLevel(tracksRef.current[index])
       playBreakThenSong(index, nextCount, previousIndex, 'manual')
     },
-    [interrupt, mode, playBreakThenSong],
+    [interrupt, mode, playBreakThenSong, prepareLevel],
   )
 
   const seek = useCallback((time: number) => {
@@ -2663,6 +2756,9 @@ export function useStation(
     discardBreaks()
     nextSongRef.current?.removeAttribute('src')
     nextSongRef.current?.load()
+    musicUrl.current = ''
+    for (const job of measuring.current.values()) job.abort()
+    measuring.current.clear()
     goodTracksRef.current.clear()
     badTracksRef.current.clear()
     passPlayedRef.current.clear()
@@ -2711,8 +2807,10 @@ export function useStation(
   }, [])
 
   useEffect(() => {
+    const jobs = measuring.current
     return () => {
       stopRef.current = true
+      for (const job of jobs.values()) job.abort()
       interrupt()
       keepAliveRef.current?.pause()
       sfxRef.current?.pause()
@@ -2730,10 +2828,11 @@ export function useStation(
     cueVersionRef.current += 1
     queuedSkip.current?.abort()
     bufferNext(tracksRef.current[index])
+    prepareLevel(tracksRef.current[index])
     nextIndexPromiseRef.current = Promise.resolve(index)
     setPlannedNextIndex(index)
     return true
-  }, [bufferNext])
+  }, [bufferNext, prepareLevel])
 
   const isOnAir = mode === 'break' || mode === 'song' || mode === 'loading'
 
@@ -2765,6 +2864,7 @@ export function useStation(
     volume,
     setVolume,
     analyser,
+    micLevel,
     start,
     pause,
     resume,

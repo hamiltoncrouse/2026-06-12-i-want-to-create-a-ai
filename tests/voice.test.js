@@ -2,22 +2,63 @@ import { test, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import handler from '../api/voice.js'
 import { usesAudioTags } from '../lib/voice-config.js'
+import { readFileSync } from 'node:fs'
+import { MPEGDecoder } from 'mpg123-decoder'
+import { measureLoudness } from '../lib/broadcast-dsp.js'
 const env = { ...process.env }, fetchBefore = globalThis.fetch, warnBefore = console.warn
 afterEach(() => { process.env = { ...env }; globalThis.fetch = fetchBefore; console.warn = warnBefore })
-async function request(overrides = {}, fail = false, bodyOverrides = {}) {
+async function request(overrides = {}, fail = false, bodyOverrides = {}, audio = new Uint8Array([1, 2, 3])) {
   process.env.ELEVENLABS_API_KEY = 'test-key'; process.env.OPENAI_API_KEY = 'test-key'
   delete process.env.VOICE_PROVIDER; delete process.env.ELEVENLABS_MODEL
   Object.assign(process.env, overrides)
   const calls = []
   globalThis.fetch = async (url, options) => {
+    // The embedded encoder initializes from a local WebAssembly data URL.
+    if (String(url).startsWith('data:application/wasm')) return fetchBefore(url, options)
     calls.push({ url, body: JSON.parse(options.body) })
-    return fail && url.includes('elevenlabs') ? new Response('Unavailable', { status: 503 }) : new Response(new Uint8Array([1, 2, 3]))
+    return fail && url.includes('elevenlabs') ? new Response('Unavailable', { status: 503 }) : new Response(audio)
   }
   console.warn = () => {}
-  const res = { headers: {}, setHeader(k, v) { this.headers[k] = v }, status(n) { this.code = n; return this }, send() {}, end() {}, json() {} }
+  const res = { headers: {}, setHeader(k, v) { this.headers[k] = v }, status(n) { this.code = n; return this }, send(data) { this.data = data }, end() {}, json() {} }
   await handler({ method: 'POST', body: { text: '[excited] Welcome back! [laughing] What a song.', voice: 'ash', elevenVoiceId: 'existing-custom-voice', speaker: 'dj', djId: 'blaze-morning-crew', ...bodyOverrides } }, res)
   return { calls, res }
 }
+test('both WORD provider paths return a mastered MP3 and synchronized levels', async () => {
+  // Use a local stereo effect as a repeatable provider fixture.
+  const bytes = readFileSync(new URL('../public/audio/phone-ring-short.mp3', import.meta.url))
+  for (const speaker of ['dj', 'imaging']) {
+    const fallback = speaker === 'imaging'
+    const { res, calls } = await request({}, fallback, { djId: 'sir-paul', speaker }, bytes)
+    assert.equal(calls.length, fallback ? 2 : 1)
+    assert.equal(res.headers['X-Voice-Provider'], fallback ? 'openai-fallback' : 'elevenlabs')
+    assert.equal(res.headers['X-Voice-Processing'], 'word-v1')
+    assert.equal(res.headers['Content-Type'], 'audio/mpeg')
+    const levels = Buffer.from(res.headers['X-Voice-Envelope'], 'base64')
+    const decoder = new MPEGDecoder()
+    await decoder.ready
+    const { sampleRate, channelData: [mono], errors } = decoder.decode(res.data)
+    decoder.free()
+    assert.deepEqual(errors, [])
+    assert.equal(sampleRate, 44100)
+    assert.ok(Math.abs(mono.length / sampleRate - 1.13) < 0.08)
+    assert.ok(Math.abs(measureLoudness([mono], sampleRate) + 17) < 0.6)
+    assert.equal(levels.length, Math.ceil(1.13 * 25))
+    assert.ok(levels[0] > levels.at(-1))
+  }
+})
+
+test('codec failures preserve the original take without marking it mastered or resynthesizing', async () => {
+  for (const [djId, bytes] of [
+    ['sir-paul', Buffer.alloc(500)],
+    ['blaze-morning-crew', readFileSync(new URL('../public/audio/phone-ring-short.mp3', import.meta.url))],
+  ]) {
+    const { calls, res } = await request({}, false, { djId }, bytes)
+    assert.equal(calls.length, 1)
+    assert.equal(res.headers['X-Voice-Processing'], undefined)
+    assert.equal(res.headers['X-Voice-Envelope'], undefined)
+    assert.deepEqual(res.data, bytes)
+  }
+})
 test('v4 preserves selected voice and tags using supported dialogue settings', async () => {
   const { calls, res } = await request()
   assert.equal(calls.length, 1)

@@ -5,12 +5,13 @@ const BAR_COUNT = 96
 
 type VisualizerProps = {
   analyser: AnalyserNode | null
+  micLevel: () => number | undefined
   mode: StationMode
   color: string
   children?: ReactNode
 }
 
-export function Visualizer({ analyser, mode, color, children }: VisualizerProps) {
+export function Visualizer({ analyser, micLevel, mode, color, children }: VisualizerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const modeRef = useRef(mode)
   const analyserRef = useRef(analyser)
@@ -56,11 +57,16 @@ export function Visualizer({ analyser, mode, color, children }: VisualizerProps)
       const t = now / 1000
       const live = activeMode === 'break' && node
 
-      if (live) node.getByteFrequencyData(freq)
+      const speech = activeMode === 'break' ? micLevel() : undefined
+      if (live && speech === undefined) node.getByteFrequencyData(freq)
 
       for (let i = 0; i < BAR_COUNT; i++) {
         let target = 0.05
-        if (live) {
+        if (speech !== undefined) {
+          // Direct playback has no spectrum node. Use the same measured
+          // speech level as the music fader to animate the halo.
+          target = 0.05 + speech * (0.68 + 0.24 * Math.cos(i * Math.PI / 8))
+        } else if (live) {
           // Mirror the voice spectrum around the circle so it reads as a halo.
           const half = BAR_COUNT / 2
           const j = i < half ? i : BAR_COUNT - 1 - i
@@ -112,7 +118,7 @@ export function Visualizer({ analyser, mode, color, children }: VisualizerProps)
 
     raf = requestAnimationFrame(draw)
     return () => cancelAnimationFrame(raf)
-  }, [])
+  }, [micLevel])
 
   return (
     <div className="visualizer">

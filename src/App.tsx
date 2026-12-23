@@ -371,6 +371,7 @@ function App() {
     volume,
     setVolume,
     analyser,
+    micLevel,
     start,
     pause,
     resume,
@@ -1264,7 +1265,7 @@ function App() {
               className="visualizerWrap"
               onPointerDown={() => setBloomKey((key) => key + 1)}
             >
-              <Visualizer analyser={analyser} mode={mode} color={selectedDj.color}>
+              <Visualizer analyser={analyser} micLevel={micLevel} mode={mode} color={selectedDj.color}>
                 <div className={mode === 'song' ? 'vinyl spinning' : 'vinyl'}>
                   <span className="vinylLabel">{initials(selectedDj.name)}</span>
                 </div>

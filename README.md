@@ -9,7 +9,7 @@ Airbreak is your personal AI radio station, built as a mobile-first web app and 
 - Real-radio talk-ups: the DJ speaks dry, the next song fades in under the last five seconds of the talk, then swells to full volume.
 - A real station clock: song talk, station bumpers, fictional commercials, listener call-in requests, and news & weather rotate between songs, with a control for how often the DJ talks (every song / 2 / 3 / 5).
 - Multi-voice breaks: callers speak in a different voice through a phone-line filter, and a station colleague (news desk, traffic copter, or sports desk) introduces themselves and files reports in a third voice.
-- Produced bumpers: a deep imaging voice with slap-echo over a synthesized whoosh-and-boom stinger.
+- Produced bumpers use a separate announcer. WORD keeps the announcer free of echo.
 - The station prepares the opening break while idle. During playback it buffers one upcoming track and records the next scheduled break. Sir Paul prepares a separate intro for Skip when his normal link discusses the previous record. This uses an extra script and voice take on music links. Calls, commercials and features use a single version.
 - Skip uses a ready break or continues directly to the next track. A weak signal can delay the change while the current track stays on air. The browser controls how much music is buffered. This can use additional mobile data and does not provide full offline playback.
 - The station playlist loads automatically on launch from the default manifest and is shuffled.
@@ -122,6 +122,14 @@ Plain `GET /api/voices` (voice names and IDs) stays open.
 
 The music-source scanner (`/api/library`) only fetches public `http(s)`
 addresses; `localhost` and private-network hosts are refused.
+
+## WORD audio processing
+
+For Sir Paul and his cast, `/api/voice` masters the provider MP3 on the server. Each voice has its own EQ, three-band compression, dynamic de-essing, saturation and peak limiting. Spoken commercials use the same profiles. The target is −17 LUFS mono, about −14 LUFS when played on two channels. Mastering uses embedded WebAssembly and requires no additional synthesis request. On a codec failure the endpoint returns the original recording and the foreground player can apply its usual effects.
+
+The player sends MP3s marked `X-Voice-Processing: word-v1` directly to a media element. The `X-Voice-Envelope` header carries base64-encoded RMS levels at 40 ms intervals. During talk-ups these control the music level and the visualizer. Breaks starting with the screen locked play sequentially on the music element. A lock mid-sentence leaves the direct voice element playing. A device that ignores volume changes should also play the voice before the song.
+
+For consistent song levels, include `integratedLufs` or `replayGainDb` in each manifest entry. Set `channels` to 1 for mono. With no tags, the player estimates loudness from a short local sample or a CORS-readable range of up to 512 KiB on a good connection. It can attenuate loud tracks. Quiet or unreadable tracks keep their original level. Analysis never blocks Skip.
 
 ## Expressive voices
 

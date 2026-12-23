@@ -65,6 +65,15 @@ function finiteNumber(value, min, max) {
   return Math.min(max, Math.max(min, number))
 }
 
+// Keep measured loudness and ReplayGain distinct. The former is a level,
+// the latter a signed adjustment relative to the ReplayGain reference.
+function levelTag(value, unit, min, max) {
+  if (typeof value === 'string') value = value.trim().replace(unit, '').trim()
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value)) return undefined
+  const number = Number(value)
+  return Number.isFinite(number) && number >= min && number <= max ? number : undefined
+}
+
 function optionalString(value, maxLength = 220) {
   const text = String(value || '').trim().replace(/\s+/g, ' ')
   return text ? text.slice(0, maxLength) : undefined
@@ -96,6 +105,9 @@ function trackMetadata(item) {
   const year = finiteNumber(item.year, 1900, 2100)
   const energy = finiteNumber(item.energy, 1, 5)
   const durationSec = finiteNumber(item.durationSec, 1, 60 * 60)
+  const lufs = levelTag(item.integratedLufs ?? item.loudnessLufs ?? item.lufs ?? item.loudness, /LUFS$/i, -70, 3)
+  const gain = levelTag(item.replayGainTrackGain ?? item.replaygain_track_gain ??
+    item.REPLAYGAIN_TRACK_GAIN ?? item.replayGainDb, /dB$/i, -40, 40)
   const introSec = finiteNumber(item.introSec, 0, 600)
   const outroSec = finiteNumber(item.outroSec, 0, 600)
   const weight = finiteNumber(item.weight, 0.1, 10)
@@ -112,6 +124,9 @@ function trackMetadata(item) {
   if (typeof energy === 'number') metadata.energy = Math.round(energy)
   if (tempo) metadata.tempo = tempo
   if (typeof durationSec === 'number') metadata.durationSec = Math.round(durationSec)
+  if (lufs !== undefined) metadata.integratedLufs = lufs
+  if (gain !== undefined) metadata.replayGainDb = gain
+  if ((lufs !== undefined || gain !== undefined) && Number(item.channels) === 1) metadata.channels = 1
   if (typeof introSec === 'number') metadata.introSec = Math.round(introSec)
   if (typeof outroSec === 'number') metadata.outroSec = Math.round(outroSec)
   if (facts) metadata.facts = facts

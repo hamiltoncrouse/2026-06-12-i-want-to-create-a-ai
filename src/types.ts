@@ -26,6 +26,9 @@ export type Track = {
   energy?: number
   tempo?: 'slow' | 'mid' | 'upbeat' | 'fast' | string
   durationSec?: number
+  integratedLufs?: number
+  replayGainDb?: number
+  channels?: number
   introSec?: number
   outroSec?: number
   facts?: string[]
@@ -168,6 +171,8 @@ export type BreakSegment = {
   speaker: BreakSpeaker
   text: string
   audioUrl?: string
+  mastered?: boolean
+  envelope?: Uint8Array
   requestId?: string
 }
 

@@ -12,8 +12,10 @@
   },
   "dependencies": {
     "lucide-react": "^1.17.0",
+    "mpg123-decoder": "1.0.3",
     "react": "^19.2.6",
-    "react-dom": "^19.2.6"
+    "react-dom": "^19.2.6",
+    "wasm-media-encoders": "0.7.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
