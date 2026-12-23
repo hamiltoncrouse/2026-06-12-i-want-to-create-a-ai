@@ -47,7 +47,7 @@ export function cleanVenue(venue: VenueProfile): VenueProfile {
   }
 }
 
-export const defaultFolderUrl = import.meta.env.VITE_MUSIC_MANIFEST_URL || 'https://mwalk.neocities.org/music/manifest.json'
+export const defaultFolderUrl = import.meta.env?.VITE_MUSIC_MANIFEST_URL || 'https://mwalk.neocities.org/music/manifest.json'
 
 export const demoTracks: Track[] = [
   {
@@ -732,9 +732,10 @@ const breakRotation: BreakKind[] = [
   'songTalk',
 ]
 
-// The reporter can follow up on the call after the sponsor break.
+// Give the first record a back-announce. Space music links evenly while
+// keeping the call before Jean's report and the station ID separate.
 const paulRotation: BreakKind[] = [
-  'caller', 'commercial', 'newsWeather', 'songTalk', 'bumper', 'songTalk',
+  'songTalk', 'caller', 'commercial', 'songTalk', 'newsWeather', 'bumper',
 ]
 
 export function selectBreakKind(playCount: number, djId?: string): BreakKind {

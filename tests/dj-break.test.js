@@ -2,6 +2,7 @@ import { test, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import handler from '../api/dj-break.js'
 import cardHandler from '../api/song-card.js'
+import { validPaulBackSell } from '../lib/sir-paul.js'
 const oldFetch = globalThis.fetch, env = { ...process.env }
 afterEach(() => { globalThis.fetch = oldFetch; process.env = { ...env } })
 const response = () => ({ headers: {}, setHeader(k, v) { this.headers[k] = v }, status(n) { this.code = n; return this }, json(value) { this.body = value; return this } })
@@ -75,6 +76,76 @@ test('Sir Paul routes through Astra and keeps the current call when using the st
   assert.equal(requests[0].input, requests[1].input)
   assert.deepEqual(res.body.segments.map(s => s.speaker), ['dj', 'reporter', 'dj'])
   assert.equal(res.body.writerModel, 'gpt-6.1-sol')
+})
+
+test('Paul reacts to the finished recording using its notes and retries a next-only link', async () => {
+  process.env.OPENAI_API_KEY = 'test-only'
+  process.env.OPENAI_SCRIPT_MODEL = 'gpt-6.1-sol'
+  const requests = []
+  const script = 'I love how those strings answer the voice. Eleanor Rigby, the Beatles. Now for Miles Davis, So What.'
+  globalThis.fetch = async (_, options) => {
+    requests.push(JSON.parse(options.body))
+    return Response.json({ output_text: JSON.stringify({
+      kind: 'songTalk', usedMaterialIds: ['beatles-eleanor-rigby:strings', 'miles-so-what:opener'],
+      segments: [{ speaker: 'dj', text: requests.length === 1 ? 'Here is Miles Davis, So What.' : script }],
+    }) })
+  }
+  const res = response()
+  const body = { kind: 'songTalk', dj: { id: 'sir-paul' },
+    previousTrack: { title: 'Eleanor Rigby', artist: 'The Beatles', album: 'Revolver',
+      version: 'original studio recording', djNotes: 'Previous note' },
+    nextTrack: { title: 'So What', artist: 'Miles Davis', djNotes: 'Next note' },
+  }
+  await handler({ method: 'POST', body }, res)
+  assert.deepEqual(requests.map(r => r.model), ['gpt-6.3-astra', 'gpt-6.1-sol'])
+  assert.match(requests[0].instructions, /Back-announce previousTrack by title and artist/)
+  assert.match(requests[0].instructions, /personal, specific reaction/)
+  const input = JSON.parse(requests[0].input)
+  assert.equal(input.previousTrack.title, 'Eleanor Rigby')
+  assert.equal(input.nextTrack.title, 'So What')
+  assert.deepEqual(input.patter.material.filter(m => m.type === 'library').map(m => m.text), ['Previous note'])
+  assert.deepEqual(res.body.usedFactIds, ['beatles-eleanor-rigby:strings'])
+  assert.equal(res.body.script, script)
+})
+
+test('spoken IDs allow edition labels, numbers and punctuation without dropping the song', () => {
+  const link = script => ({ kind: 'songTalk', segments: [{ speaker: 'dj', text: script }], script })
+  const previous = { title: 'Summer of ’69 (Live)', artist: 'Bryan Adams' }
+  assert.ok(validPaulBackSell(link('Summer of sixty-nine, Bryan Adams. Some title, that.'), previous))
+  assert.ok(!validPaulBackSell(link('Bryan Adams. What a voice.'), previous))
+  assert.ok(validPaulBackSell(link('Kinks, You Really Got Me.'), {
+    title: 'You Really Got Me - Mono Mix', artist: 'The Kinks',
+  }))
+})
+
+test('Paul never back-announces an empty slot or a library placeholder', async () => {
+  process.env.OPENAI_API_KEY = 'test-only'
+  const requests = []
+  globalThis.fetch = async (_, options) => {
+    requests.push(JSON.parse(options.body))
+    return Response.json({ output_text: JSON.stringify({ kind: 'songTalk',
+      segments: [{ speaker: 'dj', text: 'Here comes So What.' }],
+    }) })
+  }
+  for (const previousTrack of [null, { title: 'Untitled Track', artist: 'Unknown Artist' }]) {
+    const res = response()
+    await handler({ method: 'POST', body: { kind: 'songTalk', dj: { id: 'sir-paul' }, previousTrack,
+      nextTrack: { title: 'So What', artist: 'Miles Davis' } } }, res)
+    assert.equal(res.body.source, 'openai')
+    const request = requests.at(-1)
+    assert.equal(JSON.parse(request.input).previousTrack, null)
+    assert.doesNotMatch(request.instructions, /Back-announce previousTrack/)
+    assert.ok(JSON.parse(request.input).patter.material.some(m => m.id === 'miles-so-what:opener'))
+  }
+})
+
+test('a failed writer preserves the previous ID without inventing credits', async () => {
+  delete process.env.OPENAI_API_KEY
+  const res = response()
+  await handler({ method: 'POST', body: { kind: 'songTalk', dj: { id: 'sir-paul' },
+    previousTrack: { title: 'Blue in Green', artist: 'Unknown Artist' },
+    nextTrack: { title: 'So What' } } }, res)
+  assert.equal(res.body.script, 'You just heard Blue in Green. Up next, So What.')
 })
 
 test('Paul reads the second and fifth ads solo. The others keep the announcer.', async () => {

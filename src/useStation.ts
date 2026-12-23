@@ -1820,7 +1820,7 @@ export function useStation(
     }
   }, [])
 
-  const advanceRef = useRef<(fromIndex: number, prevCount: number) => void>(() => undefined)
+  const advanceRef = useRef<(fromIndex: number, prevCount: number, ended: boolean) => void>(() => undefined)
 
   const beginSong = useCallback(
     (index: number, count: number, duck = DUCK_LEVEL) => {
@@ -1829,12 +1829,12 @@ export function useStation(
       if (!track) return
       audio.onended = () => {
         if (stopRef.current) return
-        advanceRef.current(index, count)
+        advanceRef.current(index, count, true)
       }
       audio.onerror = () => {
         if (stopRef.current) return
         if (track.id) badTracksRef.current.add(track.id)
-        advanceRef.current(index, count)
+        advanceRef.current(index, count, false)
       }
       audio.ontimeupdate = () => {
         setProgress({
@@ -2063,7 +2063,7 @@ export function useStation(
   }, [playBreakThenSong])
 
   const advance = useCallback(
-    async (fromIndex: number, prevCount: number) => {
+    async (fromIndex: number, prevCount: number, ended: boolean) => {
       if (stopRef.current) return
       const run = runRef.current
       const nextCount = prevCount + 1
@@ -2127,9 +2127,12 @@ export function useStation(
             playBackgroundLiner(nextIndex, nextCount)
           }
         } else {
-          const previous = reshuffled && djRef.current.id === 'sir-paul'
-            ? tracksRef.current.findIndex(track => track.id === finishedTrack?.id)
-            : fromIndex
+          // A failed stream must not reuse Paul's prepared back-announce.
+          let previous: number | undefined = fromIndex
+          if (djRef.current.id === 'sir-paul') {
+            if (!ended) previous = undefined
+            else if (reshuffled) previous = tracksRef.current.findIndex(track => track.id === finishedTrack?.id)
+          }
           chainRef.current(nextIndex, nextCount, previous)
         }
       } else {
@@ -2194,7 +2197,7 @@ export function useStation(
           if (tracksRef.current[indexRef.current]?.id) {
             badTracksRef.current.add(tracksRef.current[indexRef.current].id)
           }
-          advanceRef.current(indexRef.current, countRef.current)
+          advanceRef.current(indexRef.current, countRef.current, false)
         }
       } else {
         const audio = lockedBreakRef.current ? songRef.current : breakRef.current
@@ -2376,7 +2379,8 @@ export function useStation(
 
   const skip = useCallback(() => {
     if (!tracksRef.current.length) return
-    const previousIndex = phaseRef.current === 'song' ? indexRef.current : undefined
+    const previousIndex = phaseRef.current === 'song' && djRef.current.id !== 'sir-paul'
+      ? indexRef.current : undefined
     interrupt()
     const run = runRef.current
     const nextCount = countRef.current + 1
@@ -2397,10 +2401,10 @@ export function useStation(
 
   const playTrack = useCallback(
     (index: number) => {
-      // Capture the song being left before the cursor moves, so the DJ
-      // back-announces what actually played rather than the track just picked.
+      // Paul only comments on completed records, never a manual skip.
       const previousIndex =
-        phaseRef.current === 'song' && indexRef.current !== index ? indexRef.current : undefined
+        phaseRef.current === 'song' && indexRef.current !== index && djRef.current.id !== 'sir-paul'
+          ? indexRef.current : undefined
       indexRef.current = index
       setCurrentIndex(index)
       if (phaseRef.current === 'idle' || mode === 'idle' || mode === 'paused') {

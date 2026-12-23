@@ -178,7 +178,11 @@ What shapes a break:
 The built-in Sir Paul preset uses GPT-6.3 Astra for writing. If that request
 fails, it tries the configured station writer once. Other hosts keep the
 station model. The normal solo WORD show starts with an opening link, then
-rotates a call, a two-voice spot, a report, song talk, a bumper and song talk.
+rotates song talk, a call, a commercial, song talk, a report and a bumper.
+During song talk Paul names the record that just finished, reacts to it
+and introduces the next track. He skips the back-announce after a manual
+skip or failed stream. He reads the second commercial and every third
+commercial after that himself.
 The interval is still the listener's DJ breaks setting. Recorded calls take
 precedence over scripted callers. Jean can pick up a fictional story from
 the last five aired links in this show. A fresh show starts a new storyline.
