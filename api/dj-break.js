@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { paulDirection, paulWriter } from '../lib/sir-paul.js'
+import { paulDirection, paulPickup, paulWriter, validPaulCall } from '../lib/sir-paul.js'
 import { preparePatter, patterInstructions, compilePatter } from '../lib/patter-editor.js'
 import { deliveryInstructions, constrainBreakDelivery } from '../lib/character-delivery.js'
 import { usesAudioTags } from '../lib/voice-config.js'
@@ -493,6 +493,8 @@ export default async function handler(req, res) {
     12,
     1600,
   )
+  const pickup = isPaul && !venue && !coHost && kind === 'caller'
+    ? paulPickup(recentScripts, Boolean(body.listenerCall)) : undefined
   const isTalk = kind === 'intro' || kind === 'songTalk'
   const available = {
     previous: Boolean(previousTrack),
@@ -538,6 +540,7 @@ export default async function handler(req, res) {
       ? 'This is a TWO-HOST show. The lead host is dj.name (speaker "dj"); the co-host is dj.coHost.name (speaker "cohost"), whose personality is dj.coHost.style. Write a real conversation, not two people taking turns reading lines: each line reacts to the one before it. They answer, contradict, interrupt and needle each other, use first names, step on each other, and trail off. Four to six short segments; do not always start with the lead host or alternate perfectly. For bumper/imaging breaks keep a single "imaging" segment; for newsWeather either host can toss to the reporter and the other can react.'
       : '',
     paulShow ? paulDirection(kind, recentScripts) : `This is a "${kind}" break. ${activeKindNotes[kind]}`,
+    pickup ? 'Phone exception to the opening rules: the first dj line is pickup verbatim. Paul knows nothing about this caller until they speak.' : '',
     !paulShow && kind === 'newsWeather' ? `For this break the reporter segment is ${reporterRole}.` : '',
     !paulShow && isTalk ? `Shape of this break: ${shape.text}.` : '',
     'Say numbers, years and temperatures as spoken words. No markdown, no emoji.',
@@ -550,6 +553,7 @@ export default async function handler(req, res) {
 
   const input = JSON.stringify({
     dj: body.dj,
+    pickup,
     context: body.context,
     kind,
     previousTrack,
@@ -639,7 +643,10 @@ export default async function handler(req, res) {
         continue
       }
       const text = parseResponseText(await response.json())
-      const plan = constrainBreakDelivery(compilePatter(JSON.parse(text), body, patter), body, usesAudioTags())
+      const draft = JSON.parse(text)
+      if (pickup && draft.segments?.[0]?.speaker === 'dj') draft.segments[0].text = pickup
+      const plan = constrainBreakDelivery(compilePatter(draft, body, patter), body, usesAudioTags())
+      if (pickup && (plan.kind !== 'caller' || !validPaulCall(plan.segments, Boolean(body.listenerCall)))) continue
       if (isPaul && !plan.segments.length) continue
       res.status(200).json({ ...plan, source: 'openai', writerModel: model, broadcastId: randomUUID() })
       return

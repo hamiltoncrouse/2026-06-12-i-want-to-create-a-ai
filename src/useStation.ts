@@ -1,5 +1,6 @@
 import { spokenStationId } from '../lib/station-id.js'
 import { completeTakes, playLockedBreak } from './lockedBreak'
+import { callSegments } from './callSegments'
 import { createStationMemory, matchesBackgroundBreak, createDjProfileChangeDetector } from './stationMemory'
 import type { BackgroundBreak } from './stationMemory'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -931,14 +932,14 @@ export function useStation(
 
   const playAudioUrl = useCallback(
     (url: string, onNearEnd?: () => void, onStarted?: () => void) => {
-      return new Promise<void>((resolve) => {
+      return new Promise<boolean>((resolve) => {
         const audio = getBreakAudio()
         // Mobile browsers suspend the Web Audio context on screen lock; wake
         // it up so the voice is audible, not silently routed into a dead graph.
         audioCtxRef.current?.resume().catch(() => undefined)
-        audio.onplaying = () => onStarted?.()
-        audio.onended = () => { audio.onplaying = null; resolve() }
-        audio.onerror = () => { audio.onplaying = null; resolve() }
+        audio.onplaying = () => { audio.onplaying = null; onStarted?.() }
+        audio.onended = () => { audio.onplaying = null; resolve(true) }
+        audio.onerror = () => { audio.onplaying = null; resolve(false) }
         audio.ontimeupdate = () => {
           const remaining = audio.duration - audio.currentTime
           if (Number.isFinite(remaining) && remaining <= TALKUP_OVERLAP_S) onNearEnd?.()
@@ -947,7 +948,7 @@ export function useStation(
         audio.volume = masterRef.current
         audio.src = url
         audio.load()
-        audio.play().catch(() => { audio.onplaying = null; resolve() })
+        audio.play().catch(() => resolve(false))
       })
     },
     [getBreakAudio],
@@ -1069,6 +1070,7 @@ export function useStation(
       onNearEnd: () => void,
       onStarted?: () => void,
       isStale: () => boolean = () => stopRef.current,
+      onRecording?: (id: string) => void,
     ) => {
       const voiced: BreakSegment[] = (plan.segments || []).filter((segment) => segment.audioUrl)
       if (!voiced.length && plan.audioUrl) {
@@ -1119,12 +1121,13 @@ export function useStation(
         return
       }
 
+      const paulCall = djRef.current.id === 'sir-paul' && plan.kind === 'caller'
       for (let i = 0; i < voiced.length; i++) {
         if (isStale()) break
         // Play a run of back-to-back pre-recorded spot assets gaplessly (the
         // phone ring straight into the recorded voice) instead of swapping the
         // <audio> source between them, which leaves an audible gap.
-        if (voiced[i].speaker === 'spot') {
+        if (!paulCall && voiced[i].speaker === 'spot') {
           let j = i
           while (j + 1 < voiced.length && voiced[j + 1].speaker === 'spot') j++
           setVoiceEffect('spot')
@@ -1134,9 +1137,14 @@ export function useStation(
           i = j
           continue
         }
-        setVoiceEffect(voiced[i].speaker)
+        // Paul's ring and recording are separate turns. Use the same element
+        // as the dialogue so a failed take can't leave Paul answering silence.
+        const { speaker, requestId, audioUrl } = voiced[i]
+        setVoiceEffect(speaker)
         const isLast = i === voiced.length - 1
-        await playAudioUrl(voiced[i].audioUrl as string, isLast ? onNearEnd : undefined, onStarted)
+        const started = speaker === 'spot' ? () => { if (requestId) onRecording?.(requestId) } : onStarted
+        const played = await playAudioUrl(audioUrl as string, isLast ? onNearEnd : undefined, started)
+        if (!played && paulCall) break
       }
       setVoiceEffect('dj')
     },
@@ -1578,33 +1586,10 @@ export function useStation(
         plan.usageTipId = usageTip?.id
         segments = plan.segments?.length ? plan.segments : [{ speaker: 'dj', text: plan.script }]
 
-        if (queuedCall?.audioUrl && kind === 'caller') {
-          // Replace the scripted caller with the listener's actual recording:
-          // ring + recording as back-to-back "spot" assets so the gapless
-          // splicer trims the dead air between them (a raw phone-mic clip
-          // already sounds like a call — no synthetic phone EQ needed). If the
-          // plan came back without a caller slot, splice one in after the
-          // DJ's opener.
-          let callerAt = segments.findIndex((segment) => segment.speaker === 'caller')
-          if (callerAt < 0) {
-            callerAt = Math.min(1, segments.length)
-            segments.splice(callerAt, 0, { speaker: 'caller', text: queuedCall.text })
-          }
-          segments[callerAt] = {
-            speaker: 'spot',
-            text: queuedCall.text || 'Listener call',
-            audioUrl: queuedCall.audioUrl,
-          }
-          segments.splice(callerAt, 0, { speaker: 'spot', text: '', audioUrl: '/audio/phone-ring.mp3' })
-        } else if (activeDj.id === 'sir-paul') {
-          if (kind === 'commercial') {
-            segments.unshift({ speaker: 'spot', text: '', audioUrl: '/audio/word-spot.mp3' })
-          } else if (kind === 'caller') {
-            const callerAt = segments.findIndex(take => take.speaker === 'caller')
-            if (callerAt >= 0) {
-              segments.splice(callerAt, 0, { speaker: 'spot', text: '', audioUrl: '/audio/phone-ring-short.mp3' })
-            }
-          }
+        if (kind === 'caller') {
+          segments = callSegments(segments, activeDj.id, queuedCall)
+        } else if (activeDj.id === 'sir-paul' && kind === 'commercial') {
+          segments.unshift({ speaker: 'spot', text: '', audioUrl: '/audio/word-spot.mp3' })
         }
       }
       setBufferStatus('Recording the voice takes')
@@ -1957,8 +1942,9 @@ export function useStation(
 
       const airingDjId = djRef.current.id
       const paul = airingDjId === 'sir-paul'
+      const queued = listenerRequestsRef.current.slice(0, 3)
+      const requests = queued.map(request => request.id)
       const queuedIds = () => listenerRequestsRef.current.slice(0, 3).map(request => request.id)
-      const requests = queuedIds()
       const cueVersion = cueVersionRef.current
       const breakKind = resolveKind()
       phaseRef.current = 'loading'
@@ -1986,7 +1972,9 @@ export function useStation(
         if (started || stale()) return
         started = true
         if (breakPlan.title !== 'Standby liner') {
-          if (requests.length) onRequestsAiredRef.current?.(requests)
+          if (requests.length && !(paul && queued.some(request => request.audioUrl))) {
+            onRequestsAiredRef.current?.(requests)
+          }
           if (breakPlan.usageTipId) {
             lastUsageTipBreakRef.current = breakSeqRef.current
             lastUsageTipIdRef.current = breakPlan.usageTipId
@@ -2006,6 +1994,9 @@ export function useStation(
         )
       }
       if (!paul) markStarted()
+      const onRecording = (id: string) => {
+        if (!stale()) onRequestsAiredRef.current?.([id])
+      }
       const onVoice = () => {
         if (stale()) return
         markStarted()
@@ -2024,7 +2015,7 @@ export function useStation(
         lockedBreakRef.current = true
         duckRef.current = 1
         applyVolumes()
-        playLockedBreak(getSongAudio(), completeTakes(breakPlan), () => !stale(), onVoice, rollMusic)
+        playLockedBreak(getSongAudio(), completeTakes(breakPlan), () => !stale(), onVoice, rollMusic, onRecording)
         return
       }
 
@@ -2051,7 +2042,7 @@ export function useStation(
         bed.load()
       }
       bed.play().catch(() => undefined)
-      await playPlanAudio(breakPlan, startSongUnder, onVoice, stale)
+      await playPlanAudio(breakPlan, startSongUnder, onVoice, stale, onRecording)
       if (stale()) return
 
       startSongUnder()

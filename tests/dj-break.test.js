@@ -77,6 +77,52 @@ test('Sir Paul routes through Astra and keeps the current call when using the st
   assert.equal(res.body.writerModel, 'gpt-6.1-sol')
 })
 
+test('Paul cannot know about Maureen or her book before she speaks', async () => {
+  process.env.OPENAI_API_KEY = 'test-only'
+  const segments = [
+    { speaker: 'dj', text: 'Go on, Maureen. What’s it say?' },
+    { speaker: 'caller', text: 'Maureen in Crosby. I bought a second-hand book signed “To Maureen, all my love, Alan.”' },
+    { speaker: 'dj', text: 'Are you looking for Alan?' },
+    { speaker: 'caller', text: 'I’m married to an Alan. I’m checking his handwriting.' },
+    { speaker: 'dj', text: 'Good luck, Alan. Maureen, here’s Tony Bennett, I Could Write a Book.' },
+  ]
+  const recentScripts = []
+  globalThis.fetch = async (_, options) => {
+    const request = JSON.parse(options.body)
+    assert.match(request.instructions, /introduces herself by name/)
+    assert.match(request.instructions, /No Jean/)
+    assert.ok(!recentScripts.includes(JSON.parse(request.input).pickup))
+    return Response.json({ output_text: JSON.stringify({ kind: 'caller', segments }) })
+  }
+  for (let i = 0; i < 2; i++) {
+    const res = response()
+    await handler({ method: 'POST', body: { kind: 'caller', dj: { id: 'sir-paul' }, recentScripts } }, res)
+    assert.equal(res.body.writerModel, 'gpt-6.3-astra')
+    const [pickup, ...conversation] = res.body.segments
+    assert.doesNotMatch(pickup.text, /Maureen|book|Alan|what’s it say/i)
+    assert.deepEqual(conversation, segments.slice(1))
+    assert.equal(res.body.script, res.body.segments.map(s => s.text).join(' '))
+    recentScripts.push(pickup.text)
+  }
+})
+
+test('Paul rejects a stray reporter turn and retries with a clean phone exchange', async () => {
+  process.env.OPENAI_API_KEY = 'test-only'
+  process.env.OPENAI_SCRIPT_MODEL = 'gpt-6.1-sol'
+  const segments = [
+    { speaker: 'dj', text: 'Hello' }, { speaker: 'caller', text: 'For my mum.' },
+    { speaker: 'dj', text: 'For your mum, then.' },
+  ]
+  let attempts = 0
+  globalThis.fetch = async () => Response.json({ output_text: JSON.stringify({
+    kind: 'caller', segments: ++attempts === 1 ? [...segments, { speaker: 'reporter', text: 'Jean here.' }] : segments,
+  }) })
+  const res = response()
+  await handler({ method: 'POST', body: { kind: 'caller', dj: { id: 'sir-paul' }, listenerCall: { text: 'For my mum.' } } }, res)
+  assert.equal(res.body.writerModel, 'gpt-6.1-sol')
+  assert.deepEqual(res.body.segments.map(s => s.speaker), ['dj', 'caller', 'dj'])
+})
+
 test('recorded callers keep their own words, other hosts stay on the station model', async () => {
   process.env.OPENAI_API_KEY = 'test-only'
   process.env.OPENAI_SCRIPT_MODEL = 'gpt-6.1-sol'
@@ -87,6 +133,6 @@ test('recorded callers keep their own words, other hosts stay on the station mod
     const res = response()
     await handler({ method: 'POST', body: { kind: 'caller', dj: { id }, listenerCall: { text: 'For my mum.' } } }, res)
     assert.equal(res.body.writerModel, id === 'sir-paul' ? 'gpt-6.3-astra' : 'gpt-6.1-sol')
-    assert.equal(res.body.script, 'Hello For my mum. Cheers')
+    assert.equal(res.body.script, id === 'sir-paul' ? "Hello, you're on the air. For my mum. Cheers" : 'Hello For my mum. Cheers')
   }
 })

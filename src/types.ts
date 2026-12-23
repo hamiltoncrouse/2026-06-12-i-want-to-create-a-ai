@@ -167,6 +167,7 @@ export type BreakSegment = {
   speaker: BreakSpeaker
   text: string
   audioUrl?: string
+  requestId?: string
 }
 
 export type BreakPlan = {

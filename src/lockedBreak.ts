@@ -16,6 +16,7 @@ export function playLockedBreak(
   current: () => boolean,
   onVoice: () => void,
   finish: () => void,
+  onRecording?: (id: string) => void,
 ) {
   let position = 0
   let started = false
@@ -35,7 +36,10 @@ export function playLockedBreak(
     audio.onended = ended
     audio.onerror = () => end(true)
     audio.onplaying = () => {
-      if (!started && take.speaker !== 'spot' && current() && audio.onended === ended) {
+      if (!current() || audio.onended !== ended) return
+      audio.onplaying = null
+      if (take.requestId) onRecording?.(take.requestId)
+      if (!started && take.speaker !== 'spot') {
         started = true
         onVoice()
       }
