@@ -116,6 +116,7 @@ export type StationContext = {
 }
 
 export type ListenerRequest = {
+  contestId?: string
   id: string
   text: string
   at: string
@@ -171,6 +172,11 @@ export type BreakSegment = {
 }
 
 export type BreakPlan = {
+  feature?: 'weird' | 'trivia' | 'result'
+  contest?: { id: string; question: string }
+  solved?: boolean
+  promoted?: boolean
+  storyId?: string
   kind: BreakKind
   title: string
   script: string
@@ -178,7 +184,7 @@ export type BreakPlan = {
   showNote?: string
   segments?: BreakSegment[]
   audioUrl?: string
-  source: 'openai' | 'fallback'
+  source: 'openai' | 'fallback' | 'station'
   usageTipId?: string
   broadcastId?: string
   usedFactIds?: string[]

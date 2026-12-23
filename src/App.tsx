@@ -365,6 +365,8 @@ function App() {
     bufferStatus,
     breakLog,
     breakSeq,
+    contest,
+    contestBusyRef,
     progress,
     volume,
     setVolume,
@@ -1123,7 +1125,7 @@ function App() {
   const callTickRef = useRef(0)
 
   const finishCall = useCallback(
-    async (blob: Blob, mime: string) => {
+    async (blob: Blob, mime: string, contestId?: string) => {
       setCallState('connecting')
       const audioUrl = URL.createObjectURL(blob)
       let text = ''
@@ -1132,7 +1134,7 @@ function App() {
         const response = await fetch('/api/transcribe', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ audio: base64, mime }),
+          body: JSON.stringify({ audio: base64, mime, trivia: Boolean(contestId) }),
         })
         if (response.ok) {
           const data = (await response.json()) as { text?: string }
@@ -1142,7 +1144,7 @@ function App() {
         // The call still airs; the DJ just responds without a transcript.
       }
       let cuedTrackId: string | undefined
-      if (text) {
+      if (text && !contestId) {
         const match = matchTrackForRequest(text, tracks)
         if (match && cueTrack(match.id)) cuedTrackId = match.id
       }
@@ -1152,6 +1154,7 @@ function App() {
         at: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
         audioUrl,
         source: 'call',
+        contestId,
         cuedTrackId,
       }
       setListenerRequests((requests) => {
@@ -1162,7 +1165,7 @@ function App() {
         return next
       })
       setCallHint(
-        cuedTrackId
+        contestId ? '' : cuedTrackId
           ? "You're going on the air — and your song is cued up next."
           : "You're going on the air at the next break.",
       )
@@ -1175,6 +1178,9 @@ function App() {
 
   const startCall = useCallback(async () => {
     if (callState !== 'idle') return
+    const contestId = contest?.id
+    contestBusyRef.current = Boolean(contestId)
+    setCallState('connecting')
     setCallHint('')
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
@@ -1196,13 +1202,14 @@ function App() {
         const type = recorder.mimeType || mime || 'audio/webm'
         const blob = new Blob(callChunksRef.current, { type })
         if (blob.size < 2000) {
+          contestBusyRef.current = false
           // Too short to be a real call.
           setCallState('idle')
           setCallSeconds(0)
           setCallHint('That was a little quick — hold the line and say your piece.')
           return
         }
-        void finishCall(blob, type)
+        void finishCall(blob, type, contestId).finally(() => { contestBusyRef.current = false })
       }
       mediaRecorderRef.current = recorder
       recorder.start()
@@ -1216,10 +1223,11 @@ function App() {
         if (recorder.state === 'recording') recorder.stop()
       }, 15000)
     } catch {
+      contestBusyRef.current = false
       setCallHint('Microphone unavailable — check your browser permissions.')
       setCallState('idle')
     }
-  }, [callState, finishCall, setCallDucking])
+  }, [callState, finishCall, setCallDucking, contest, contestBusyRef])
 
   const hangUp = useCallback(() => {
     const recorder = mediaRecorderRef.current
@@ -1228,6 +1236,7 @@ function App() {
 
   const progressPct = progress.duration ? (progress.time / progress.duration) * 100 : 0
   const volumePct = volume * 100
+  const answerQueued = contest && listenerRequests.some(request => request.contestId === contest.id)
 
   return (
     <div className="app" style={{ '--dj': selectedDj.color } as CSSProperties}>
@@ -1364,6 +1373,12 @@ function App() {
                 {nowScript ||
                   `${selectedDj.name} is standing by with ${selectedDj.format}. Hit play to go live.`}
               </p>
+              {contest && !answerQueued && (
+                <button type="button" className="freqChip"
+                  onClick={() => document.getElementById('request-line')?.scrollIntoView({ block: 'center' })}>
+                  <Phone size={14} /> Go to the trivia line
+                </button>
+              )}
             </div>
 
             <div className="railBlock">
@@ -1413,7 +1428,7 @@ function App() {
               </div>
             </div>
 
-            <div className="requestPanel">
+            <div className="requestPanel" id="request-line">
               <div className="requestHeader">
                 <span className="upNextLabel">Request line</span>
                 <span>{listenerRequests.length} queued</span>
@@ -1437,11 +1452,18 @@ function App() {
                   <Send size={18} />
                 </button>
               </div>
+              {contest && (
+                <div className="contestPrompt" role="status">
+                  <strong>First correct caller wins a dedication</strong>
+                  <p>{contest.question}</p>
+                  <small>Say just your answer. Your recording will play on your station.</small>
+                </div>
+              )}
               <button
                 type="button"
                 className={callState === 'recording' ? 'callButton recording' : 'callButton'}
                 onClick={callState === 'recording' ? hangUp : startCall}
-                disabled={callState === 'connecting'}
+                disabled={callState === 'connecting' || Boolean(answerQueued)}
               >
                 {callState === 'connecting' ? (
                   <Loader2 className="spinIcon" size={17} />
@@ -1452,7 +1474,7 @@ function App() {
                   ? `On the line ${callSeconds}s — tap to hang up`
                   : callState === 'connecting'
                     ? 'Patching you through to the studio…'
-                    : 'Call the station — get on the air'}
+                    : answerQueued ? 'Answer queued' : contest ? 'Call Paul with your answer' : 'Call the station — get on the air'}
               </button>
               {callHint && <p className="hintLine">{callHint}</p>}
               {!!listenerRequests.length && (
@@ -2338,19 +2360,21 @@ function App() {
               {breakLog.map((entry) => (
                 <div className="logEntry" key={entry.id}>
                   <div className="logMeta">
-                    <span className="kindChip">{breakKindLabels[entry.kind] || entry.kind}</span>
+                    <span className="kindChip">{entry.feature ? entry.title : breakKindLabels[entry.kind] || entry.kind}</span>
                     <span>{entry.at}</span>
                   </div>
                   <p>{entry.script}</p>
                   {entry.evidence?.map((fact) => (
-                    <a key={fact.id} href={fact.source} target="_blank" rel="noreferrer">Song note source</a>
+                    <a key={fact.id} href={fact.source} target="_blank" rel="noreferrer">
+                      {entry.feature === 'weird' ? fact.text : entry.feature === 'result' ? 'Trivia source' : 'Song note source'}
+                    </a>
                   ))}
                 </div>
               ))}
             </div>
             <div className="queueMeta">
               <span>{bufferStatus}</span>
-              <span>Next: {breakKindLabels[selectBreakKind(breakSeq, selectedDj.id)]}</span>
+              {selectedDj.id !== 'sir-paul' && <span>Next: {breakKindLabels[selectBreakKind(breakSeq, selectedDj.id)]}</span>}
             </div>
             <div className="infoCard memoryCard">
               <h3>{selectedDj.name}&apos;s show memory</h3>

@@ -1,6 +1,7 @@
 import { spokenStationId } from '../lib/station-id.js'
 import { completeTakes, playLockedBreak } from './lockedBreak'
 import { callSegments } from './callSegments'
+import { createPaulShow, isPaulShow, queuedForBreak, slotKind, type Contest } from './paulShow'
 import { createStationMemory, matchesBackgroundBreak, createDjProfileChangeDetector } from './stationMemory'
 import type { BackgroundBreak } from './stationMemory'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -247,6 +248,9 @@ export function useStation(
   const [currentIndex, setCurrentIndex] = useState(0)
   const [playCount, setPlayCount] = useState(0)
   const [breakSeq, setBreakSeq] = useState(0)
+  const contestBusyRef = useRef(false)
+  const [contest, setContest] = useState<Contest>()
+  const paulShow = useRef(createPaulShow())
   const [mode, setMode] = useState<StationMode>('idle')
   const [status, setStatus] = useState('Ready to broadcast')
   const [nowScript, setNowScript] = useState('')
@@ -338,6 +342,10 @@ export function useStation(
 
   useEffect(() => {
     if (djRef.current.id !== dj.id) showScriptsRef.current = []
+    if (isPaulShow(djRef.current) !== isPaulShow(dj)) {
+      paulShow.current = createPaulShow()
+      setContest(undefined)
+    }
     djRef.current = dj
     if (!djProfileChanged.current(dj)) return
     const saved = memoryStore.current.read(dj.id)
@@ -1146,7 +1154,7 @@ export function useStation(
         setVoiceEffect(speaker)
         const isLast = i === voiced.length - 1
         const started = speaker === 'spot' ? () => { if (requestId) onRecording?.(requestId) } : onStarted
-        const played = await playAudioUrl(audioUrl as string, isLast && !liveRead ? onNearEnd : undefined, started)
+        const played = await playAudioUrl(audioUrl as string, isLast && !liveRead && !plan.feature ? onNearEnd : undefined, started)
         if (!played && paulCall) break
       }
       setVoiceEffect('dj')
@@ -1477,6 +1485,7 @@ export function useStation(
     // A recorded listener call takes over the next break: the caller's actual
     // voice goes on the air and the DJ responds.
     if (listenerRequestsRef.current.some((request) => request.audioUrl)) return 'caller'
+    if (isPaulShow(djRef.current)) return slotKind(paulShow.current.peek().slot)
     const seq = breakSeqRef.current
     const hasSpot = Boolean(djSpots[djRef.current.id]?.length)
     if (hasSpot && spotBreakDue(seq)) return 'commercial'
@@ -1490,7 +1499,11 @@ export function useStation(
     const nextTrack = activeTracks[index]
     const previousTrack = typeof previousIndex === 'number' ? activeTracks[previousIndex] : undefined
     const queuedAfter = activeTracks[(index + 1) % activeTracks.length]
-    const queuedRequests = listenerRequestsRef.current.slice(0, 3)
+    const show = isPaulShow(djRef.current) ? paulShow.current.peek() : undefined
+    const queuedRequests = queuedForBreak(listenerRequestsRef.current, Boolean(show))
+    const queuedCall = queuedRequests.find(request => request.audioUrl)
+    const scheduled = !queuedCall || (show?.contest && queuedCall.contestId === show.contest.id)
+    const feature = scheduled && show && ['weird', 'trivia', 'result'].includes(show.slot) ? show.slot : undefined
     const requestKey = queuedRequests.map((request) => request.id).join(',') || 'no-requests'
     const usageTip = selectUsageTip(kind)
     const steeringKey = JSON.stringify({
@@ -1506,6 +1519,9 @@ export function useStation(
     const key = [
       index,
       kind,
+      feature || '',
+      show?.contest?.id || '',
+      show?.upcoming || '',
       previousTrack?.id || 'no-prev',
       nextTrack?.id || 'empty',
       queuedAfter?.id || 'no-after',
@@ -1553,7 +1569,6 @@ export function useStation(
       } else {
         // A recorded call: the caller's real voice airs; the transcript lets
         // the writer script the DJ's answer around what was actually said.
-        const queuedCall = queuedRequests.find((request) => request.audioUrl)
         const breakResponse = await fetch('/api/dj-break', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1561,11 +1576,14 @@ export function useStation(
             dj: djRef.current,
             context: contextRef.current,
             kind,
+            feature,
+            contestId: show?.contest?.id,
+            upcoming: scheduled ? show?.upcoming : undefined,
             thisShow: activeDj.id === 'sir-paul' ? showScriptsRef.current : undefined,
             previousTrack: trackBrief(previousTrack),
             nextTrack: trackBrief(nextTrack),
             queue: activeTracks.slice(index, index + 6).map(trackBrief).filter(Boolean),
-            listenerRequests: queuedRequests.map(({ id, text }) => ({ id, text })),
+            listenerRequests: feature ? [] : queuedRequests.map(({ id, text }) => ({ id, text })),
             listenerCall: queuedCall
               ? {
                   text: queuedCall.text,
@@ -1946,9 +1964,11 @@ export function useStation(
 
       const airingDjId = djRef.current.id
       const paul = airingDjId === 'sir-paul'
-      const queued = listenerRequestsRef.current.slice(0, 3)
+      const show = isPaulShow(djRef.current) ? paulShow.current : undefined
+      const getQueue = () => queuedForBreak(listenerRequestsRef.current, Boolean(show))
+      const queued = getQueue()
       const requests = queued.map(request => request.id)
-      const queuedIds = () => listenerRequestsRef.current.slice(0, 3).map(request => request.id)
+      const queuedIds = () => getQueue().map(request => request.id)
       const cueVersion = cueVersionRef.current
       const breakKind = resolveKind()
       phaseRef.current = 'loading'
@@ -1962,7 +1982,8 @@ export function useStation(
         songsSinceBreakRef.current = 1
         segueToSong(index, count)
       }
-      if (!breakPlan || (paul && (
+      if (!breakPlan || (show && (show !== paulShow.current ||
+          (breakPlan.feature === 'result' && contestBusyRef.current))) || (paul && (
         djRef.current.id !== airingDjId || tracksRef.current !== activeTracks ||
         cueVersion !== cueVersionRef.current || requests.join(',') !== queuedIds().join(',')
       ))) {
@@ -1976,7 +1997,11 @@ export function useStation(
         if (started || stale()) return
         started = true
         if (breakPlan.title !== 'Standby liner') {
-          if (requests.length && !(paul && queued.some(request => request.audioUrl))) {
+          if (show && show === paulShow.current) {
+            show.aired(breakPlan, queued.some(request => Boolean(request.audioUrl)))
+            setContest(show.peek().contest)
+          }
+          if (requests.length && !breakPlan.feature && !(paul && queued.some(request => request.audioUrl))) {
             onRequestsAiredRef.current?.(requests)
           }
           if (breakPlan.usageTipId) {
@@ -2434,6 +2459,8 @@ export function useStation(
 
   const setLibrary = useCallback((next: Track[]) => {
     showScriptsRef.current = []
+    paulShow.current = createPaulShow()
+    setContest(undefined)
     stopRef.current = true
     interrupt()
     keepAliveRef.current?.pause()
@@ -2510,6 +2537,8 @@ export function useStation(
 
   return {
     tracks,
+    contest: isPaulShow(dj) && mode === 'song' ? contest : undefined,
+    contestBusyRef,
     clearDjMemory,
     cueTrack,
     setCallDucking,

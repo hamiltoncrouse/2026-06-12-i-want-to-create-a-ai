@@ -177,8 +177,11 @@ What shapes a break:
 
 The built-in Sir Paul preset uses GPT-6.3 Astra for writing. If that request
 fails, it tries the configured station writer once. Other hosts keep the
-station model. The normal solo WORD show starts with an opening link, then
-rotates song talk, a call, a commercial, song talk, a report and a bumper.
+station model. Sir Paul’s solo show opens with an introduction. He talks
+about the music at the first scheduled break and every third break after
+that. Calls, ads, reports, station IDs, trivia and odd news shuffle around
+those music breaks. Paul previews features on the schedule. A listener
+call can interrupt the running order without displacing a booked feature.
 During song talk Paul names the record that just finished, reacts to it
 and introduces the next track. He skips the back-announce after a manual
 skip or failed stream. He reads the second commercial and every third
@@ -187,6 +190,20 @@ The interval is still the listener's DJ breaks setting. Recorded calls take
 precedence over scripted callers. Jean can pick up a fictional story from
 the last five aired links in this show. A fresh show starts a new storyline.
 The station name stays WORD on screen and is spelled out in speech.
+
+During a quiz, use **Call Paul with your answer** on the request line
+while the music plays. Say the answer clearly. This is a single-device
+show. Paul judges the transcript, plays your recording and dedicates the
+next record to the first correct caller. A miss leaves the question open.
+If no recording is queued, a fictional caller answers on the next break.
+The answer and its source appear in the break log after the reveal.
+
+**Sir Paul’s News of the Weird** searches BBC News, The Guardian and UPI
+Odd News via Google News for light human-interest stories from the past
+week. The announcer introduces the feature and Paul credits the outlet.
+Open the linked headline in the break log to read the reporting. If the
+feeds are empty or the available stories have all aired, Jean takes the
+regular news slot instead.
 
 Set `OPENAI_SCRIPT_MODEL` to any model your OpenAI account can use (the default
 is `gpt-5.4-mini`). In Vercel: Project → Settings → Environment Variables → add

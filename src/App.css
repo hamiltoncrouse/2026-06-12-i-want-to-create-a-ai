@@ -977,6 +977,20 @@ textarea {
   padding: 14px 15px;
 }
 
+.contestPrompt {
+  display: grid;
+  gap: 5px;
+  padding: 12px;
+  border-left: 3px solid var(--dj);
+  background: var(--card-strong);
+  border-radius: 4px 12px 12px 4px;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.contestPrompt p { margin: 0; }
+.contestPrompt small { color: var(--muted); }
+
 .requestHeader {
   display: flex;
   align-items: center;

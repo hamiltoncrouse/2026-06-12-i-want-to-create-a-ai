@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { paulPromo, triviaBreak, weirdBreak, weirdDirection } from '../lib/paul-features.js'
+import { findWeirdStory } from '../lib/weird-news.js'
 import { paulDirection, paulLiveReadDue, paulPickup, paulPreviousTrack, paulWriter, validPaulBackSell, validPaulCall } from '../lib/sir-paul.js'
 import { preparePatter, patterInstructions, compilePatter } from '../lib/patter-editor.js'
 import { deliveryInstructions, constrainBreakDelivery } from '../lib/character-delivery.js'
@@ -485,10 +487,6 @@ export default async function handler(req, res) {
   }
 
   const body = req.body || {}
-  if (!process.env.OPENAI_API_KEY) {
-    res.status(200).json({ ...fallbackBreak(body), broadcastId: randomUUID() })
-    return
-  }
 
   const kind = breakKinds.includes(body.kind) ? body.kind : 'songTalk'
   const nextTrack = compactTrack(body.nextTrack || body.currentTrack)
@@ -502,6 +500,13 @@ export default async function handler(req, res) {
       : null
   const isPaul = body.dj?.id === 'sir-paul'
   const paulShow = isPaul && !venue && !coHost && !body.listenerCall
+  const send = plan => res.status(200).json({ ...plan, broadcastId: randomUUID() })
+  const trivia = isPaul && !venue && !coHost && triviaBreak(body)
+  if (trivia) return send(trivia)
+  const story = paulShow && kind === 'newsWeather' && body.feature === 'weird'
+    ? await findWeirdStory(stringArray(body.continuity?.storyIds, 40, 80)) : null
+  const fallback = () => story ? weirdBreak(story) : fallbackBreak(body)
+  if (!process.env.OPENAI_API_KEY) return send(fallback())
   const paulTalk = paulShow && kind === 'songTalk'
   const previous = compactTrack(body.previousTrack)
   const previousTrack = paulTalk ? paulPreviousTrack(previous) : previous
@@ -519,6 +524,8 @@ export default async function handler(req, res) {
   const pickup = isPaul && !venue && !coHost && kind === 'caller'
     ? paulPickup(recentScripts, Boolean(body.listenerCall)) : undefined
   const isTalk = kind === 'intro' || kind === 'songTalk'
+  const upcoming = paulShow && isTalk ? body.upcoming : undefined
+  const promo = paulPromo(upcoming, recentScripts)
   const available = {
     previous: Boolean(previousTrack),
     local: Boolean(body.context?.headlines?.length || body.context?.facts),
@@ -537,7 +544,11 @@ export default async function handler(req, res) {
           ? pickWeighted(lengths).rule
           : 'Keep the whole break under 110 words.'
 
-  const instructions = [
+  const instructions = story ? [
+    'You are Sir Paul, a warm, wry Liverpool radio host reading real human-interest news on WORD.',
+    weirdDirection,
+    'Use kind newsWeather and one segment with speaker dj. The script is just the segment text. Spell out numbers. No stage directions, tags or markdown.',
+  ].join(' ') : [
     'You write what the DJ says between records on a radio station. Every word is spoken aloud by a voice actor, live. You are not describing a DJ; you are the jock.',
     patterInstructions,
     'THE STATION.',
@@ -563,6 +574,8 @@ export default async function handler(req, res) {
       ? 'This is a TWO-HOST show. The lead host is dj.name (speaker "dj"); the co-host is dj.coHost.name (speaker "cohost"), whose personality is dj.coHost.style. Write a real conversation, not two people taking turns reading lines: each line reacts to the one before it. They answer, contradict, interrupt and needle each other, use first names, step on each other, and trail off. Four to six short segments; do not always start with the lead host or alternate perfectly. For bumper/imaging breaks keep a single "imaging" segment; for newsWeather either host can toss to the reporter and the other can react.'
       : '',
     paulShow ? paulDirection(kind, recentScripts, { solo, backSell }) : `This is a "${kind}" break. ${activeKindNotes[kind]}`,
+    promo ? 'Tease the booked feature in promo in one fresh, conversational aside before introducing nextTrack. Use your own words. Allow extra words for it. Never specify a time or promise any other feature.' : '',
+    promo && upcoming === 'weird' ? 'Mention the search for News of the Weird. No story details or guarantee of a story yet.' : '',
     pickup ? 'Phone exception to the opening rules: the first dj line is pickup verbatim. Paul knows nothing about this caller until they speak.' : '',
     !paulShow && kind === 'newsWeather' ? `For this break the reporter segment is ${reporterRole}.` : '',
     !paulShow && isTalk ? `Shape of this break: ${shape.text}.` : '',
@@ -574,10 +587,13 @@ export default async function handler(req, res) {
     .filter(Boolean)
     .join(' ')
 
-  const input = JSON.stringify({
+  const input = JSON.stringify(story ? {
+    kind, context: { story: { title: story.title, summary: story.summary } },
+  } : {
     dj: body.dj,
     pickup,
     context: body.context,
+    promo: promo || undefined,
     kind,
     previousTrack,
     nextTrack,
@@ -669,6 +685,10 @@ export default async function handler(req, res) {
       const draft = JSON.parse(text)
       if (pickup && draft.segments?.[0]?.speaker === 'dj') draft.segments[0].text = pickup
       const plan = constrainBreakDelivery(compilePatter(draft, body, patter), body, usesAudioTags())
+      if (story) {
+        if (plan.segments.length !== 1 || plan.segments[0].speaker !== 'dj' || !plan.script.trim()) continue
+        return send({ ...weirdBreak(story, plan), writerModel: model })
+      }
       if (pickup && (plan.kind !== 'caller' || !validPaulCall(plan.segments, Boolean(body.listenerCall)))) continue
       if (backSell && !validPaulBackSell(plan, previousTrack)) continue
       if (paulAd) {
@@ -677,11 +697,20 @@ export default async function handler(req, res) {
             plan.segments.some((take, i) => take.speaker !== roles[i] || !take.text.trim())) continue
       }
       if (isPaul && !plan.segments.length) continue
-      res.status(200).json({ ...plan, source: 'openai', writerModel: model, broadcastId: randomUUID() })
+      if (promo && plan.segments[0]?.speaker === 'dj') {
+        const first = plan.segments[0]
+        const mentions = { caller: /phone|lines|on the air|ring in|callers?/i, trivia: /quiz|question|trivia/i, newsWeather: /Jean/i, weird: /weird/i }
+        if (!mentions[upcoming].test(first.text)) {
+          first.text = promo + ' ' + first.text
+          plan.script = plan.segments.map(s => s.text).join(' ')
+        }
+        plan.promoted = true
+      }
+      send({ ...plan, source: 'openai', writerModel: model })
       return
     } catch {
       if (!isPaul) break
     }
   }
-  res.status(200).json({ ...fallbackBreak(body), broadcastId: randomUUID() })
+  send(fallback())
 }

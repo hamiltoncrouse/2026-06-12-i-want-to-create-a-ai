@@ -732,8 +732,7 @@ const breakRotation: BreakKind[] = [
   'songTalk',
 ]
 
-// Give the first record a back-announce. Space music links evenly while
-// keeping the call before Jean's report and the station ID separate.
+// Legacy timing for venue and co-host overrides. The solo show uses paulShow.ts.
 const paulRotation: BreakKind[] = [
   'songTalk', 'caller', 'commercial', 'songTalk', 'newsWeather', 'bumper',
 ]

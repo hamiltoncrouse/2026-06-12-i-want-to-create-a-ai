@@ -45,7 +45,8 @@ export default async function handler(req, res) {
     form.append('model', process.env.OPENAI_TRANSCRIBE_MODEL || 'whisper-1')
     form.append(
       'prompt',
-      'A listener calling in to a radio show with a song request, dedication, or shout-out.',
+      req.body.trivia ? 'A short answer to a music trivia question on a radio show.' :
+        'A listener calling in to a radio show with a song request, dedication, or shout-out.',
     )
 
     const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
