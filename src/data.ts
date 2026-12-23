@@ -487,7 +487,7 @@ export const presetDjs: DjProfile[] = [
     id: 'sir-paul',
     name: 'Sir Paul',
     handle: "Liverpool's own, live on WORD",
-    tagline: "Classic '60s and '70s rock from a fella who was there.",
+    tagline: "Liverpool callers, local capers and classic '60s and '70s rock.",
     format: 'classic 60s and 70s rock, Merseybeat, the British Invasion, and the songs of a lifetime',
     city: 'Liverpool, England',
     stationName: 'WORD',
@@ -732,9 +732,15 @@ const breakRotation: BreakKind[] = [
   'songTalk',
 ]
 
-export function selectBreakKind(playCount: number): BreakKind {
+// The reporter can follow up on the call after the sponsor break.
+const paulRotation: BreakKind[] = [
+  'caller', 'commercial', 'newsWeather', 'songTalk', 'bumper', 'songTalk',
+]
+
+export function selectBreakKind(playCount: number, djId?: string): BreakKind {
   if (playCount === 0) return 'intro'
-  return breakRotation[(playCount - 1) % breakRotation.length]
+  const rotation = djId === 'sir-paul' ? paulRotation : breakRotation
+  return rotation[(playCount - 1) % rotation.length]
 }
 
 // When a DJ has a produced spot, air it on a fixed cadence: the 4th break

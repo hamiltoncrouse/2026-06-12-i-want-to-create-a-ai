@@ -1,3 +1,5 @@
+import { spokenStationId } from '../lib/station-id.js'
+import { completeTakes, playLockedBreak } from './lockedBreak'
 import { createStationMemory, matchesBackgroundBreak, createDjProfileChangeDetector } from './stationMemory'
 import type { BackgroundBreak } from './stationMemory'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -142,14 +144,14 @@ function softenVocatives(text: string, names: string[]) {
 // spaced out, which is ElevenLabs' recommended way to spell something letter by
 // letter. Pull the call letters from the DJ's station name / call sign and
 // space any jammed occurrence in the spoken text ("WICH" -> "W I C H").
-// Call-letter-shaped brands that are also real English words are meant to be
-// spoken as the word (WORD, the Beatles song), not spelled out letter by letter.
-const SPOKEN_AS_WORD = new Set(['word', 'weird', 'kind', 'hard', 'wave'])
+// Never match ordinary English words case-insensitively. Sir Paul's WORD
+// station ID is handled separately at the point of speech.
+const SKIP_GENERIC_SPACING = new Set(['word', 'weird', 'kind', 'hard', 'wave'])
 
 function callLetterTokens(dj: DjProfile) {
   const tokens = new Set<string>()
   const add = (raw: string) => {
-    if (/^[KW][A-Za-z]{2,4}$/.test(raw) && !SPOKEN_AS_WORD.has(raw.toLowerCase())) {
+    if (/^[KW][A-Za-z]{2,4}$/.test(raw) && !SKIP_GENERIC_SPACING.has(raw.toLowerCase())) {
       tokens.add(raw.toUpperCase())
     }
   }
@@ -311,6 +313,8 @@ export function useStation(
   const memoryStore = useRef(createStationMemory(() => window.localStorage))
   const djProfileChanged = useRef(createDjProfileChangeDetector())
   const recentScriptsRef = useRef<string[]>([])
+  const showScriptsRef = useRef<string[]>([])
+  const lockedBreakRef = useRef(false)
   const showNotesRef = useRef<string[]>([])
   const recentTrackIdsRef = useRef<string[]>([])
   const recentArtistsRef = useRef<string[]>([])
@@ -320,6 +324,7 @@ export function useStation(
   const goodTracksRef = useRef<Set<string>>(new Set())
   const badTracksRef = useRef<Set<string>>(new Set())
   const nextIndexPromiseRef = useRef<Promise<number> | null>(null)
+  const cueVersionRef = useRef(0)
   const lastUsageTipBreakRef = useRef(-12)
   const lastUsageTipIdRef = useRef('')
   const chainRef = useRef<(index: number, count: number, previousIndex?: number) => Promise<void>>(
@@ -331,6 +336,7 @@ export function useStation(
   }, [tracks])
 
   useEffect(() => {
+    if (djRef.current.id !== dj.id) showScriptsRef.current = []
     djRef.current = dj
     if (!djProfileChanged.current(dj)) return
     const saved = memoryStore.current.read(dj.id)
@@ -438,6 +444,11 @@ export function useStation(
   // Stop everything audible and retire any in-flight break or transition.
   const interrupt = useCallback(() => {
     runRef.current += 1
+    if (lockedBreakRef.current && songRef.current) {
+      const audio = songRef.current
+      audio.onplaying = audio.onended = audio.onerror = null
+      lockedBreakRef.current = false
+    }
     if (rampRef.current) cancelAnimationFrame(rampRef.current)
     rampRef.current = null
     window.speechSynthesis?.cancel()
@@ -878,6 +889,11 @@ export function useStation(
   }, [])
 
   const rememberAired = useCallback((djId: string, plan: BreakPlan) => {
+    if (djId === 'sir-paul' && djRef.current.id === djId && plan.broadcastId &&
+        plan.title !== 'Standby liner' && !memoryStore.current.read(djId).broadcastIds.includes(plan.broadcastId) &&
+        !plan.segments?.some(take => take.speaker === 'spot' && take.text)) {
+      showScriptsRef.current = [...showScriptsRef.current, plan.script].slice(-5)
+    }
     const saved = memoryStore.current.record(djId, plan)
     if (djRef.current.id === djId) {
       recentScriptsRef.current = saved.recentScripts
@@ -886,6 +902,7 @@ export function useStation(
   }, [])
 
   const clearDjMemory = useCallback(() => {
+    showScriptsRef.current = []
     memoryStore.current.clear(djRef.current.id)
     recentScriptsRef.current = []
     showNotesRef.current = []
@@ -1079,7 +1096,9 @@ export function useStation(
       // Open the transition with a produced sound effect, whatever voice
       // follows. Prefer a pre-generated ElevenLabs bed; if none is available,
       // bumpers still get the synth stinger so the imaging never falls flat.
-      const sfxCategory = breakSfxCategory[plan.kind]
+      const hasProducedCue = djRef.current.id === 'sir-paul' &&
+        (plan.kind === 'caller' || plan.kind === 'commercial') && voiced.some(take => take.speaker === 'spot')
+      const sfxCategory = !hasProducedCue && breakSfxCategory[plan.kind]
       const playedSfx = !playedJingle && sfxCategory ? await playSfx(sfxCategory) : false
       if (!playedSfx && plan.kind === 'bumper') {
         playStinger()
@@ -1088,13 +1107,14 @@ export function useStation(
       if (isStale()) return
 
       if (!voiced.length) {
-        const words = (plan.script || '').split(/\s+/).length
+        const spoken = spokenStationId(plan.script || '', djRef.current.id)
+        const words = spoken.split(/\s+/).length
         const overlapDelay = Math.max(
           0,
           (words / SPOKEN_WORDS_PER_SECOND - TALKUP_OVERLAP_S) * 1000,
         )
         const overlapTimer = window.setTimeout(onNearEnd, overlapDelay)
-        await speakFallback(plan.script || '', onStarted)
+        await speakFallback(spoken, onStarted)
         window.clearTimeout(overlapTimer)
         return
       }
@@ -1176,6 +1196,11 @@ export function useStation(
   // live, Web-Audio-processed breaks can't run). Generated once per DJ.
   const prepareBackgroundLiners = useCallback(async () => {
     const activeDj = djRef.current
+    if (activeDj.id === 'sir-paul') {
+      // The same standby take is available on either side of screen lock.
+      void requestStandbyLiner()
+      return
+    }
     const key = `${activeDj.id}:${activeDj.voice}:${activeDj.elevenVoice || ''}`
     if (bgLinersKeyRef.current === key && bgLinersRef.current.length) return
     bgLinersKeyRef.current = key
@@ -1213,7 +1238,7 @@ export function useStation(
     )
     if (bgLinersKeyRef.current !== key) return
     bgLinersRef.current = urls.filter((url): url is string => Boolean(url))
-  }, [])
+  }, [requestStandbyLiner])
 
   // Pre-build one longer, song-aware break for lock mode: ask the writer for a
   // real song-talk script about the track that just played and what's next,
@@ -1444,12 +1469,12 @@ export function useStation(
     const seq = breakSeqRef.current
     const hasSpot = Boolean(djSpots[djRef.current.id]?.length)
     if (hasSpot && spotBreakDue(seq)) return 'commercial'
-    const base = selectBreakKind(seq)
+    const base = selectBreakKind(seq, djRef.current.id)
     if (hasSpot && base === 'commercial') return 'songTalk'
     return base
   }, [])
 
-  const requestBreak = useCallback((index: number, kind: BreakKind, previousIndex?: number) => {
+  const requestBreak = useCallback((index: number, kind: BreakKind, previousIndex?: number, cachedOnly = false) => {
     const activeTracks = tracksRef.current
     const nextTrack = activeTracks[index]
     const previousTrack = typeof previousIndex === 'number' ? activeTracks[previousIndex] : undefined
@@ -1477,10 +1502,12 @@ export function useStation(
       usageTip?.id || 'no-tip',
       steeringKey,
       djRef.current.id,
+      djRef.current.id === 'sir-paul' ? breakSeqRef.current : '',
       memoryStore.current.read(djRef.current.id).airedCount,
     ].join(':')
     const existing = preloadRef.current.get(key)
     if (existing) return existing
+    if (cachedOnly) return Promise.resolve(null)
 
     // A produced spot (e.g. Johnny London's Blue Ribbon Pontiac ad) replaces
     // the AI commercial on its scheduled cadence: host lines are still voiced
@@ -1523,6 +1550,7 @@ export function useStation(
             dj: djRef.current,
             context: contextRef.current,
             kind,
+            thisShow: activeDj.id === 'sir-paul' ? showScriptsRef.current : undefined,
             previousTrack: trackBrief(previousTrack),
             nextTrack: trackBrief(nextTrack),
             queue: activeTracks.slice(index, index + 6).map(trackBrief).filter(Boolean),
@@ -1568,6 +1596,15 @@ export function useStation(
             audioUrl: queuedCall.audioUrl,
           }
           segments.splice(callerAt, 0, { speaker: 'spot', text: '', audioUrl: '/audio/phone-ring.mp3' })
+        } else if (activeDj.id === 'sir-paul') {
+          if (kind === 'commercial') {
+            segments.unshift({ speaker: 'spot', text: '', audioUrl: '/audio/word-spot.mp3' })
+          } else if (kind === 'caller') {
+            const callerAt = segments.findIndex(take => take.speaker === 'caller')
+            if (callerAt >= 0) {
+              segments.splice(callerAt, 0, { speaker: 'spot', text: '', audioUrl: '/audio/phone-ring-short.mp3' })
+            }
+          }
         }
       }
       setBufferStatus('Recording the voice takes')
@@ -1687,8 +1724,22 @@ export function useStation(
 
   const requestBreakForAir = useCallback(
     async (index: number, kind: BreakKind, previousIndex?: number) => {
-      const breakPromise = requestBreak(index, kind, previousIndex)
+      const paul = djRef.current.id === 'sir-paul'
+      const cachedOnly = paul && document.hidden
+      const breakPromise = requestBreak(index, kind, previousIndex, cachedOnly)
       const standbyPromise = requestStandbyLiner()
+      if (paul) {
+        // Never block a locked phone on a timer or a network request. While
+        // visible, let a cold opener finish before resorting to standby.
+        let timer: number | undefined
+        const deadline = cachedOnly ? Promise.resolve(null) : new Promise<null>(resolve => {
+          timer = window.setTimeout(() => resolve(null), kind === 'intro' ? 4500 : BREAK_GRACE_MS)
+        })
+        const plan = await Promise.race([breakPromise, deadline])
+        if (timer !== undefined) window.clearTimeout(timer)
+        if (plan && completeTakes(plan).length) return plan
+        return Promise.race([standbyPromise, Promise.resolve(null)])
+      }
       let fallbackTimer: number | undefined
       const gracePromise = new Promise<'grace'>((resolve) => {
         fallbackTimer = window.setTimeout(() => {
@@ -1700,7 +1751,7 @@ export function useStation(
       if (fallbackTimer) window.clearTimeout(fallbackTimer)
 
       if (result !== 'grace') {
-        if (hasVoicedAudio(result)) return result
+        if (result && hasVoicedAudio(result)) return result
         const standby = await standbyPromise
         return standby || result
       }
@@ -1743,7 +1794,7 @@ export function useStation(
         // Use the same probed/steered successor that advance() will play.
         // Guessing index + 1 produces a stale custom break when that track is
         // unavailable or steering chooses another song.
-        if (document.hidden && bgCustomDueRef.current) {
+        if (djRef.current.id !== 'sir-paul' && document.hidden && bgCustomDueRef.current) {
           void prepareBackgroundBreak(index, nextIndex)
         }
         const songsUntilBreak = Math.max(0, breakEveryRef.current - songsSinceBreakRef.current)
@@ -1828,7 +1879,7 @@ export function useStation(
       updateMediaSession(track)
       // In lock mode, pre-build a longer song-aware break every few songs so a
       // customized take is ready to air when this track ends.
-      if (document.hidden) {
+      if (document.hidden && djRef.current.id !== 'sir-paul') {
         bgSongsRef.current += 1
         if (bgSongsRef.current % BG_CUSTOM_EVERY === 0) {
           bgCustomDueRef.current = true
@@ -1905,42 +1956,77 @@ export function useStation(
       const stale = () => stopRef.current || run !== runRef.current
 
       const airingDjId = djRef.current.id
+      const paul = airingDjId === 'sir-paul'
+      const queuedIds = () => listenerRequestsRef.current.slice(0, 3).map(request => request.id)
+      const requests = queuedIds()
+      const cueVersion = cueVersionRef.current
       const breakKind = resolveKind()
       phaseRef.current = 'loading'
       setMode('loading')
       setStatus('Cueing the mic')
       const breakPlan = await requestBreakForAir(index, breakKind, previousIndex)
       if (stale()) return
+      const rollMusic = () => {
+        if (stale()) return
+        lockedBreakRef.current = false
+        songsSinceBreakRef.current = 1
+        segueToSong(index, count)
+      }
+      if (!breakPlan || (paul && (
+        djRef.current.id !== airingDjId || tracksRef.current !== activeTracks ||
+        cueVersion !== cueVersionRef.current || requests.join(',') !== queuedIds().join(',')
+      ))) {
+        rollMusic()
+        return
+      }
       breakPlan.broadcastId ??=
         globalThis.crypto?.randomUUID?.() ?? `local-${Date.now()}-${Math.random().toString(36).slice(2)}`
-      if (breakPlan.title !== 'Standby liner') {
-        const airedRequestIds = listenerRequestsRef.current.slice(0, 3).map((request) => request.id)
-        if (airedRequestIds.length) onRequestsAiredRef.current?.(airedRequestIds)
-        if (breakPlan.usageTipId) {
-          lastUsageTipBreakRef.current = breakSeqRef.current
-          lastUsageTipIdRef.current = breakPlan.usageTipId
+      let started = false
+      const markStarted = () => {
+        if (started || stale()) return
+        started = true
+        if (breakPlan.title !== 'Standby liner') {
+          if (requests.length) onRequestsAiredRef.current?.(requests)
+          if (breakPlan.usageTipId) {
+            lastUsageTipBreakRef.current = breakSeqRef.current
+            lastUsageTipIdRef.current = breakPlan.usageTipId
+          }
         }
+        breakSeqRef.current += 1
+        setBreakSeq(breakSeqRef.current)
+        setBreakLog((prev) =>
+          [
+            {
+              ...breakPlan,
+              id: Date.now(),
+              at: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+            },
+            ...prev,
+          ].slice(0, 12),
+        )
+      }
+      if (!paul) markStarted()
+      const onVoice = () => {
+        if (stale()) return
+        markStarted()
+        rememberAired(airingDjId, breakPlan)
       }
 
       phaseRef.current = 'break'
       setMode('break')
       setStatus('On the mic')
       setNowScript(breakPlan.script)
-      breakSeqRef.current += 1
-      setBreakSeq(breakSeqRef.current)
-      setBreakLog((prev) =>
-        [
-          {
-            ...breakPlan,
-            id: Date.now(),
-            at: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
-          },
-          ...prev,
-        ].slice(0, 12),
-      )
       indexRef.current = index
       setCurrentIndex(index)
       setProgress({ time: 0, duration: 0 })
+
+      if (paul && document.hidden) {
+        lockedBreakRef.current = true
+        duckRef.current = 1
+        applyVolumes()
+        playLockedBreak(getSongAudio(), completeTakes(breakPlan), () => !stale(), onVoice, rollMusic)
+        return
+      }
 
       // The DJ speaks dry; the song fades in under the last seconds of the talk.
       let songStarted = false
@@ -1965,7 +2051,7 @@ export function useStation(
         bed.load()
       }
       bed.play().catch(() => undefined)
-      await playPlanAudio(breakPlan, startSongUnder, () => rememberAired(airingDjId, breakPlan), stale)
+      await playPlanAudio(breakPlan, startSongUnder, onVoice, stale)
       if (stale()) return
 
       startSongUnder()
@@ -1974,7 +2060,7 @@ export function useStation(
       setStatus('On air')
       rampDuck(1, SWELL_MS)
     },
-    [beginSong, getSongAudio, playPlanAudio, prepareNext, rampDuck, requestBreakForAir, resolveKind, rememberAired],
+    [applyVolumes, beginSong, getSongAudio, playPlanAudio, prepareNext, rampDuck, requestBreakForAir, resolveKind, rememberAired, segueToSong],
   )
 
   useEffect(() => {
@@ -2022,16 +2108,13 @@ export function useStation(
       }
       // A skip or pause while the next track was being verified wins.
       if (stopRef.current || run !== runRef.current) return
-      // DJ breaks play through the Web Audio graph, which mobile browsers
-      // suspend while the tab is backgrounded or the screen is locked — a break
-      // there would go silent and stall the show. So while hidden, skip the
-      // break and keep songs flowing back to back; the break resumes (the
-      // counter keeps climbing) as soon as the app is in the foreground again.
+      // Sir Paul uses the same scheduled plan on both sides of screen lock.
+      // Other stations keep their separate single-voice background bridges.
       // A queued call jumps the break cadence: the caller goes on the air at
       // the very next transition instead of waiting out "every N songs".
       const callWaiting = listenerRequestsRef.current.some((request) => request.audioUrl)
       if (songsSinceBreakRef.current >= breakEveryRef.current || callWaiting) {
-        if (document.hidden) {
+        if (document.hidden && djRef.current.id !== 'sir-paul') {
           // Locked/backgrounded: a live break would be silent. Every few songs
           // air the longer, song-aware break we pre-built during the track;
           // otherwise slip in a quick liner. A full break resumes in foreground.
@@ -2049,7 +2132,10 @@ export function useStation(
             playBackgroundLiner(nextIndex, nextCount)
           }
         } else {
-          chainRef.current(nextIndex, nextCount, fromIndex)
+          const previous = reshuffled && djRef.current.id === 'sir-paul'
+            ? tracksRef.current.findIndex(track => track.id === finishedTrack?.id)
+            : fromIndex
+          chainRef.current(nextIndex, nextCount, previous)
         }
       } else {
         songsSinceBreakRef.current += 1
@@ -2064,7 +2150,10 @@ export function useStation(
   }, [advance])
 
   useEffect(() => {
-    if (!listenerRequests.length || phaseRef.current !== 'song' || !tracksRef.current.length) return
+    // A host switch drops cached takes even when the playlist stays the same.
+    // Rewarm the upcoming transition when switching to Paul mid-song.
+    const due = dj.id === 'sir-paul' && songsSinceBreakRef.current >= breakEvery
+    if ((!listenerRequests.length && !due) || phaseRef.current !== 'song' || !tracksRef.current.length) return
     const timer = window.setTimeout(() => {
       void (async () => {
         const fromIndex = indexRef.current
@@ -2076,7 +2165,7 @@ export function useStation(
       })()
     }, 300)
     return () => window.clearTimeout(timer)
-  }, [findPlayableIndex, listenerRequests, requestBreak, resolveKind])
+  }, [findPlayableIndex, listenerRequests, requestBreak, resolveKind, dj.id, breakEvery])
 
   // Self-healing watchdog: mobile browsers reject play() or stall streams
   // after interruptions (screen lock, phone calls, flaky cell data). Retry
@@ -2113,7 +2202,7 @@ export function useStation(
           advanceRef.current(indexRef.current, countRef.current)
         }
       } else {
-        const audio = breakRef.current
+        const audio = lockedBreakRef.current ? songRef.current : breakRef.current
         if (audio?.src && audio.paused && !audio.ended && !window.speechSynthesis?.speaking) {
           audio.play().catch(() => undefined)
         }
@@ -2146,7 +2235,7 @@ export function useStation(
         const audio = songRef.current
         if (audio?.src && audio.paused && !audio.ended) audio.play().catch(() => undefined)
       } else if (phase === 'break') {
-        const audio = breakRef.current
+        const audio = lockedBreakRef.current ? songRef.current : breakRef.current
         if (audio?.src && audio.paused && !audio.ended && !window.speechSynthesis?.speaking) {
           audio.play().catch(() => undefined)
         }
@@ -2178,7 +2267,7 @@ export function useStation(
       () => {
         requestBreak(indexRef.current, resolveKind())
       },
-      context.generatedAt ? 300 : 4000,
+      context.generatedAt || dj.id === 'sir-paul' ? 300 : 4000,
     )
     return () => window.clearTimeout(timer)
   }, [mode, tracks, currentIndex, dj.id, context.generatedAt, requestBreak, resolveKind])
@@ -2230,6 +2319,7 @@ export function useStation(
     const run = runRef.current
     stallRef.current = { time: 0, at: 0 }
     setBufferStatus('Writing the opening break')
+    showScriptsRef.current = []
     countRef.current = 0
     setPlayCount(0)
     breakSeqRef.current = 0
@@ -2344,6 +2434,7 @@ export function useStation(
   }, [])
 
   const setLibrary = useCallback((next: Track[]) => {
+    showScriptsRef.current = []
     stopRef.current = true
     interrupt()
     keepAliveRef.current?.pause()
@@ -2410,6 +2501,7 @@ export function useStation(
   const cueTrack = useCallback((trackId: string) => {
     const index = tracksRef.current.findIndex((track) => track.id === trackId)
     if (index < 0) return false
+    cueVersionRef.current += 1
     nextIndexPromiseRef.current = Promise.resolve(index)
     setPlannedNextIndex(index)
     return true

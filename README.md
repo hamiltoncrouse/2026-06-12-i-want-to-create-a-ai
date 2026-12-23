@@ -175,6 +175,15 @@ What shapes a break:
 
 ### Using a better writer model
 
+The built-in Sir Paul preset uses GPT-6.3 Astra for writing. If that request
+fails, it tries the configured station writer once. Other hosts keep the
+station model. The normal solo WORD show starts with an opening link, then
+rotates a call, a two-voice spot, a report, song talk, a bumper and song talk.
+The interval is still the listener's DJ breaks setting. Recorded calls take
+precedence over scripted callers. Jean can pick up a fictional story from
+the last five aired links in this show. A fresh show starts a new storyline.
+The station name stays WORD on screen and is spelled out in speech.
+
 Set `OPENAI_SCRIPT_MODEL` to any model your OpenAI account can use (the default
 is `gpt-5.4-mini`). In Vercel: Project → Settings → Environment Variables → add
 `OPENAI_SCRIPT_MODEL`, then redeploy. If the name is wrong or the account lacks

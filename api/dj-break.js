@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { paulDirection, paulWriter } from '../lib/sir-paul.js'
 import { preparePatter, patterInstructions, compilePatter } from '../lib/patter-editor.js'
 import { deliveryInstructions, constrainBreakDelivery } from '../lib/character-delivery.js'
 import { usesAudioTags } from '../lib/voice-config.js'
@@ -483,6 +484,8 @@ export default async function handler(req, res) {
     body.dj && typeof body.dj.coHost === 'object' && body.dj.coHost && body.dj.coHost.name
       ? body.dj.coHost
       : null
+  const isPaul = body.dj?.id === 'sir-paul'
+  const paulShow = isPaul && !venue && !coHost && !body.listenerCall
   const activeKindNotes = venue ? venueKindNotes : kindNotes
   const activeReporterRoles = venue ? venueReporterRoles : reporterRoles
   const recentScripts = stringArray(
@@ -517,6 +520,9 @@ export default async function handler(req, res) {
       ? 'This broadcast originates live from inside dj.venue.name, a (dj.venue.cuisine) in context.city, and you are the in-house host. dj.venue (tagline, owners, chef, team, signatureDishes, specials, drinks, events, hours, vibe, lore) replaces real-world news, weather, traffic, and sports: every desk, update, and break is about the room. Use the chef, owners, and staff by name, make people hungry, and treat every listener like a regular.'
       : 'The station broadcasts from context.city. For current events, use context.weather, context.headlines (local), context.national, context.world, context.sports, context.facts and localTime: news, scores and forecasts come only from there, never made up.',
     'If dj.stationName or dj.callsign is present, that is the station identity; otherwise it is Airbreak.',
+    body.dj?.id === 'sir-paul' && body.dj.callsign === 'WORD'
+      ? 'When naming the station, write exactly WORD in capitals. Use ordinary case for the song The Word and for everyday uses of word.'
+      : '',
     "context.listenerCity, when present and different from context.city, is where this listener is streaming from. Once in a while, say hello to them out there; the station stays rooted in context.city.",
     'previousTrack just ended. nextTrack starts after this break; never say it already played. If previousTrack is missing, do not back-announce anything.',
     'Track metadata (album, year, genre, mood, facts, djNotes, version, liveShow) comes from the station library. Lean on it, especially liveShow venue and date for live recordings.',
@@ -531,13 +537,13 @@ export default async function handler(req, res) {
     coHost
       ? 'This is a TWO-HOST show. The lead host is dj.name (speaker "dj"); the co-host is dj.coHost.name (speaker "cohost"), whose personality is dj.coHost.style. Write a real conversation, not two people taking turns reading lines: each line reacts to the one before it. They answer, contradict, interrupt and needle each other, use first names, step on each other, and trail off. Four to six short segments; do not always start with the lead host or alternate perfectly. For bumper/imaging breaks keep a single "imaging" segment; for newsWeather either host can toss to the reporter and the other can react.'
       : '',
-    `This is a "${kind}" break. ${activeKindNotes[kind]}`,
-    kind === 'newsWeather' ? `For this break the reporter segment is ${reporterRole}.` : '',
-    isTalk ? `Shape of this break: ${shape.text}.` : '',
+    paulShow ? paulDirection(kind, recentScripts) : `This is a "${kind}" break. ${activeKindNotes[kind]}`,
+    !paulShow && kind === 'newsWeather' ? `For this break the reporter segment is ${reporterRole}.` : '',
+    !paulShow && isTalk ? `Shape of this break: ${shape.text}.` : '',
     'Say numbers, years and temperatures as spoken words. No markdown, no emoji.',
     usesAudioTags() ? deliveryInstructions(body.dj?.id) : 'No stage directions or audio tags.',
     'The script field must be the segments joined in order.',
-    lengthRule,
+    paulShow ? '' : lengthRule,
   ]
     .filter(Boolean)
     .join(' ')
@@ -552,8 +558,9 @@ export default async function handler(req, res) {
     patter: { material: patter.material.map(({ id, type, text }) => ({ id, type, text })) },
     steering,
     usageTip,
-    callerNames: neutralFirstNames,
-    reporterNames: neutralReporterNames,
+    callerNames: paulShow ? ['Maureen', 'Nisha', 'Ruth', 'Annie', 'Jo', 'Fran', 'Sally', 'June', 'Bea', 'Kay'] : neutralFirstNames,
+    reporterNames: paulShow ? ['Jean Taylor'] : neutralReporterNames,
+    thisShow: paulShow ? stringArray(body.thisShow, 5, 900) : undefined,
     listenerRequests: Array.isArray(body.listenerRequests)
       ? body.listenerRequests.slice(0, 3).map((request) => ({
           id: request.id,
@@ -612,34 +619,33 @@ export default async function handler(req, res) {
       },
       // A stuck writer must fall back to the offline break, not stall the show.
       signal: AbortSignal.timeout(WRITER_TIMEOUT_MS),
-      body: JSON.stringify({ model, instructions, input, text: { format } }),
+      body: JSON.stringify({
+        model, instructions, input, text: { format },
+        ...(model === paulWriter ? { reasoning: { effort: 'low' } } : {}),
+      }),
     })
 
-  try {
-    const preferred = process.env.OPENAI_SCRIPT_MODEL || DEFAULT_MODEL
-    let model = preferred
-    let response = await callWriter(model)
-    // A mistyped or unavailable OPENAI_SCRIPT_MODEL should cost quality, not
-    // the show: retry once on the default before going to the offline break.
-    if (!response.ok && preferred !== DEFAULT_MODEL && [400, 403, 404].includes(response.status)) {
-      const detail = await response.text().catch(() => '')
-      console.warn(
-        `Writer model "${preferred}" was rejected (${response.status}); using ${DEFAULT_MODEL}. ${detail.replace(/\s+/g, ' ').slice(0, 300)}`,
-      )
-      model = DEFAULT_MODEL
-      response = await callWriter(model)
-    }
-
-    if (!response.ok) {
-      res.status(200).json({ ...fallbackBreak(body), broadcastId: randomUUID() })
+  const stationWriter = process.env.OPENAI_SCRIPT_MODEL || DEFAULT_MODEL
+  const preferred = isPaul ? paulWriter : stationWriter
+  const backup = isPaul ? stationWriter : DEFAULT_MODEL
+  for (const model of new Set([preferred, backup])) {
+    try {
+      const response = await callWriter(model)
+      if (!response.ok) {
+        // Preserve the station's existing policy. Astra also gets one
+        // fallback to the configured station writer on transient failures.
+        if (!isPaul && ![400, 403, 404].includes(response.status)) break
+        console.warn(`Writer ${model} unavailable (${response.status})`)
+        continue
+      }
+      const text = parseResponseText(await response.json())
+      const plan = constrainBreakDelivery(compilePatter(JSON.parse(text), body, patter), body, usesAudioTags())
+      if (isPaul && !plan.segments.length) continue
+      res.status(200).json({ ...plan, source: 'openai', writerModel: model, broadcastId: randomUUID() })
       return
+    } catch {
+      if (!isPaul) break
     }
-
-    const data = await response.json()
-    const text = parseResponseText(data)
-    const plan = constrainBreakDelivery(compilePatter(JSON.parse(text), body, patter), body, usesAudioTags())
-    res.status(200).json({ ...plan, source: 'openai', writerModel: model, broadcastId: randomUUID() })
-  } catch {
-    res.status(200).json({ ...fallbackBreak(body), broadcastId: randomUUID() })
   }
+  res.status(200).json({ ...fallbackBreak(body), broadcastId: randomUUID() })
 }

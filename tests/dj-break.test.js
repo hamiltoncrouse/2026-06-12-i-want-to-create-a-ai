@@ -52,3 +52,41 @@ test('unknown music produces no claimed research and does not trigger external l
   assert.deepEqual(res.body, { card: null, coverage: 'no-reviewed-card' })
   assert.match(res.headers['Cache-Control'], /s-maxage/)
 })
+
+test('Sir Paul routes through Astra and keeps the current call when using the station backup', async () => {
+  process.env.OPENAI_API_KEY = 'test-only'
+  process.env.OPENAI_SCRIPT_MODEL = 'gpt-6.1-sol'
+  const requests = []
+  const heard = ['Fran is waiting by the ferry for her hat.', 'A fictional ad for spanners.']
+  globalThis.fetch = async (_, options) => {
+    const request = JSON.parse(options.body)
+    requests.push(request)
+    if (request.model === 'gpt-6.3-astra') throw new Error('timeout')
+    return Response.json({ output_text: JSON.stringify({
+      kind: 'newsWeather', showNote: 'Fran has her hat.',
+      segments: [{ speaker: 'dj', text: 'Jean?' }, { speaker: 'reporter', text: 'Her hat is back!' }, { speaker: 'dj', text: 'Lovely.' }],
+    }) })
+  }
+  const res = response()
+  await handler({ method: 'POST', body: { kind: 'newsWeather', dj: { id: 'sir-paul', callsign: 'WORD' },
+    thisShow: heard, recentScripts: ['Previous show', ...heard], model: 'ignore-client-model' } }, res)
+  assert.deepEqual(requests.map(r => r.model), ['gpt-6.3-astra', 'gpt-6.1-sol'])
+  assert.deepEqual(JSON.parse(requests[0].input).thisShow, heard)
+  assert.equal(requests[0].input, requests[1].input)
+  assert.deepEqual(res.body.segments.map(s => s.speaker), ['dj', 'reporter', 'dj'])
+  assert.equal(res.body.writerModel, 'gpt-6.1-sol')
+})
+
+test('recorded callers keep their own words, other hosts stay on the station model', async () => {
+  process.env.OPENAI_API_KEY = 'test-only'
+  process.env.OPENAI_SCRIPT_MODEL = 'gpt-6.1-sol'
+  globalThis.fetch = async () => Response.json({ output_text: JSON.stringify({ kind: 'caller',
+    segments: [{ speaker: 'dj', text: 'Hello' }, { speaker: 'caller', text: 'Fake' }, { speaker: 'dj', text: 'Cheers' }],
+  }) })
+  for (const id of ['sir-paul', 'johnny-london']) {
+    const res = response()
+    await handler({ method: 'POST', body: { kind: 'caller', dj: { id }, listenerCall: { text: 'For my mum.' } } }, res)
+    assert.equal(res.body.writerModel, id === 'sir-paul' ? 'gpt-6.3-astra' : 'gpt-6.1-sol')
+    assert.equal(res.body.script, 'Hello For my mum. Cheers')
+  }
+})

@@ -1058,6 +1058,7 @@ function App() {
           voice: draftDj.voice,
           speaker: 'dj',
           style: draftDj.style,
+          elevenVoiceId: draftDj.elevenVoice,
           djId: draftDj.id,
         }),
       })
@@ -2349,7 +2350,7 @@ function App() {
             </div>
             <div className="queueMeta">
               <span>{bufferStatus}</span>
-              <span>Next: {breakKindLabels[selectBreakKind(breakSeq)]}</span>
+              <span>Next: {breakKindLabels[selectBreakKind(breakSeq, selectedDj.id)]}</span>
             </div>
             <div className="infoCard memoryCard">
               <h3>{selectedDj.name}&apos;s show memory</h3>

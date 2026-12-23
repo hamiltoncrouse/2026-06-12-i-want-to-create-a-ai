@@ -49,3 +49,35 @@ test('voice endpoint independently rejects hype for Dex even if writer validatio
   const { calls } = await request({}, false, { djId: 'dex-monroe', text: '[excited] Hello [warm] friend [shouting] tonight.' })
   assert.equal(calls[0].body.inputs[0].text, 'Hello [warm] friend tonight.')
 })
+
+test('Sir Paul spells his station on both voice paths and can still announce The Word', async () => {
+  const text = '[warm] On WORD, a word about The Word. W-O-R-D.'
+  const spoken = 'On Double you, oh, ar, dee, a word about The Word. Double you, oh, ar, dee.'
+  const { calls } = await request({}, true, { djId: 'sir-paul', text })
+  assert.equal(calls[0].body.inputs[0].text, '[warm] ' + spoken)
+  assert.equal(calls[1].body.input, spoken)
+})
+
+test('dotted and spaced IDs work in imaging without affecting other hosts or longer words', async () => {
+  const text = 'W.O.R.D. W O R D. WORDPLAY.'
+  const imaging = await request({}, false, { djId: 'sir-paul', speaker: 'imaging', text })
+  assert.equal(imaging.calls[0].body.inputs[0].text, 'Double you, oh, ar, dee. Double you, oh, ar, dee. WORDPLAY.')
+  const other = await request({}, false, { djId: 'other', text: 'WORD and The Word' })
+  assert.equal(other.calls[0].body.inputs[0].text, 'WORD and The Word')
+})
+
+test('WORD keeps Sir Paul’s selected voice and gives the supporting cast distinct recurring voices', async () => {
+  const voiceId = async (speaker, voice, elevenVoiceId) => {
+    const { calls } = await request({}, false, { djId: 'sir-paul', speaker, voice, elevenVoiceId })
+    return calls[0].body.inputs[0].voice_id
+  }
+  const lead = await voiceId('dj', 'fable', 'qiOPUczymM3Sa4n6Qt1g')
+  assert.equal(lead, 'qiOPUczymM3Sa4n6Qt1g')
+  const cast = new Set([lead])
+  for (const role of ['imaging', 'caller', 'reporter']) {
+    const first = await voiceId(role, 'ash')
+    assert.equal(first, await voiceId(role, 'echo'))
+    cast.add(first)
+  }
+  assert.equal(cast.size, 4)
+})

@@ -1,4 +1,6 @@
 import { constrainAudioTags } from '../lib/character-delivery.js'
+import { spokenStationId } from '../lib/station-id.js'
+import { paulCast } from '../lib/sir-paul.js'
 import { elevenModel, voiceProvider, stripAudioTags } from '../lib/voice-config.js'
 
 const TTS_TIMEOUT_MS = 25000
@@ -215,12 +217,14 @@ export default async function handler(req, res) {
     return
   }
 
-  const { text, voice, style, speaker, elevenVoiceId, djId } = req.body || {}
-  if (!text || typeof text !== 'string') {
+  const { text: script, voice, style, speaker, elevenVoiceId, djId } = req.body || {}
+  if (!script || typeof script !== 'string') {
     res.status(400).json({ error: 'Missing text' })
     return
   }
 
+  const text = spokenStationId(script, djId)
+  const castVoice = djId === 'sir-paul' && Object.hasOwn(paulCast, speaker) ? paulCast[speaker] : undefined
   const provider = voiceProvider()
 
   try {
@@ -229,7 +233,7 @@ export default async function handler(req, res) {
     let audio = null
     if (wantsElevenLabs) {
       // A network error or timeout here must still reach the OpenAI fallback.
-      audio = await synthElevenLabs({ text, voice, speaker, elevenVoiceId, djId }).catch((error) => {
+      audio = await synthElevenLabs({ text, voice, speaker, elevenVoiceId: elevenVoiceId || castVoice, djId }).catch((error) => {
         console.warn(`ElevenLabs voice synthesis failed: ${error instanceof Error ? error.message : error}`)
         return null
       })
