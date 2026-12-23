@@ -260,9 +260,10 @@ export default async function handler(req, res) {
         res.setHeader('X-Voice-Envelope', take.envelope)
         res.setHeader('X-Voice-Processing', 'word-v1')
         audio = take.audio
-      } catch {
+      } catch (error) {
         // Keep the original take and let the foreground mixer handle it.
-        console.warn('WORD mastering unavailable, using the original voice take')
+        const reason = error instanceof Error ? error.name : 'UnknownError'
+        console.warn(`WORD mastering unavailable (${reason}), using the original voice take`)
       }
     }
     res.setHeader('Content-Type', 'audio/mpeg')

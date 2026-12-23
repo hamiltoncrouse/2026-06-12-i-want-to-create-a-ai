@@ -7,14 +7,20 @@ import { MPEGDecoder } from 'mpg123-decoder'
 import { measureLoudness } from '../lib/broadcast-dsp.js'
 const env = { ...process.env }, fetchBefore = globalThis.fetch, warnBefore = console.warn
 afterEach(() => { process.env = { ...env }; globalThis.fetch = fetchBefore; console.warn = warnBefore })
-async function request(overrides = {}, fail = false, bodyOverrides = {}, audio = new Uint8Array([1, 2, 3])) {
+async function request(overrides = {}, fail = false, bodyOverrides = {}, audio = new Uint8Array([1, 2, 3]), failEncoder = false) {
   process.env.ELEVENLABS_API_KEY = 'test-key'; process.env.OPENAI_API_KEY = 'test-key'
   delete process.env.VOICE_PROVIDER; delete process.env.ELEVENLABS_MODEL
   Object.assign(process.env, overrides)
   const calls = []
   globalThis.fetch = async (url, options) => {
     // The embedded encoder initializes from a local WebAssembly data URL.
-    if (String(url).startsWith('data:application/wasm')) return fetchBefore(url, options)
+    if (String(url).startsWith('data:application/wasm')) {
+      if (failEncoder && !res.retried) {
+        res.retried = true
+        throw new Error('Interrupted encoder initialization')
+      }
+      return fetchBefore(url, options)
+    }
     calls.push({ url, body: JSON.parse(options.body) })
     return fail && url.includes('elevenlabs') ? new Response('Unavailable', { status: 503 }) : new Response(audio)
   }
@@ -23,6 +29,14 @@ async function request(overrides = {}, fail = false, bodyOverrides = {}, audio =
   await handler({ method: 'POST', body: { text: '[excited] Welcome back! [laughing] What a song.', voice: 'ash', elevenVoiceId: 'existing-custom-voice', speaker: 'dj', djId: 'blaze-morning-crew', ...bodyOverrides } }, res)
   return { calls, res }
 }
+test('an interrupted encoder load retries the same recording without another provider request', async () => {
+  const bytes = readFileSync(new URL('../public/audio/phone-ring-short.mp3', import.meta.url))
+  const { calls, res } = await request({}, false, { djId: 'sir-paul' }, bytes, true)
+  assert.equal(res.retried, true)
+  assert.equal(calls.length, 1)
+  assert.equal(res.headers['X-Voice-Processing'], 'word-v1')
+})
+
 test('both WORD provider paths return a mastered MP3 and synchronized levels', async () => {
   // Use a local stereo effect as a repeatable provider fixture.
   const bytes = readFileSync(new URL('../public/audio/phone-ring-short.mp3', import.meta.url))
