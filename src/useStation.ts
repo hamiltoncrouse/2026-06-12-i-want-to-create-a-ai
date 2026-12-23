@@ -1,5 +1,6 @@
 import { spokenStationId } from '../lib/station-id.js'
 import { completeTakes, playLockedBreak } from './lockedBreak'
+import { awaitPaulBreak, previousForBreak, recordTakes } from './breakPreparation'
 import { callSegments } from './callSegments'
 import { createPaulShow, isPaulShow, queuedForBreak, slotKind, type Contest } from './paulShow'
 import { createStationMemory, matchesBackgroundBreak, createDjProfileChangeDetector } from './stationMemory'
@@ -945,12 +946,20 @@ export function useStation(
         // Mobile browsers suspend the Web Audio context on screen lock; wake
         // it up so the voice is audible, not silently routed into a dead graph.
         audioCtxRef.current?.resume().catch(() => undefined)
-        audio.onplaying = () => { audio.onplaying = null; onStarted?.() }
+        let started = false
+        audio.onplaying = () => {
+          audio.onplaying = null
+          onStarted?.()
+          started = true
+        }
         audio.onended = () => { audio.onplaying = null; resolve(true) }
         audio.onerror = () => { audio.onplaying = null; resolve(false) }
         audio.ontimeupdate = () => {
           const remaining = audio.duration - audio.currentTime
-          if (Number.isFinite(remaining) && remaining <= TALKUP_OVERLAP_S) onNearEnd?.()
+          if (started && Number.isFinite(remaining) && remaining <= TALKUP_OVERLAP_S) {
+            audio.ontimeupdate = null
+            onNearEnd?.()
+          }
         }
         audio.loop = false
         audio.volume = masterRef.current
@@ -1168,6 +1177,7 @@ export function useStation(
 
   const requestStandbyLiner = useCallback(() => {
     const activeDj = djRef.current
+    if (activeDj.id === 'sir-paul') return Promise.resolve(null)
     const key = `${activeDj.id}:${activeDj.voice}:${activeDj.style}:${activeDj.callsign || ''}`
     const existing = standbyLinerRef.current.get(key)
     if (existing) return existing
@@ -1215,11 +1225,7 @@ export function useStation(
   // live, Web-Audio-processed breaks can't run). Generated once per DJ.
   const prepareBackgroundLiners = useCallback(async () => {
     const activeDj = djRef.current
-    if (activeDj.id === 'sir-paul') {
-      // The same standby take is available on either side of screen lock.
-      void requestStandbyLiner()
-      return
-    }
+    if (activeDj.id === 'sir-paul') return
     const key = `${activeDj.id}:${activeDj.voice}:${activeDj.elevenVoice || ''}`
     if (bgLinersKeyRef.current === key && bgLinersRef.current.length) return
     bgLinersKeyRef.current = key
@@ -1257,7 +1263,7 @@ export function useStation(
     )
     if (bgLinersKeyRef.current !== key) return
     bgLinersRef.current = urls.filter((url): url is string => Boolean(url))
-  }, [requestStandbyLiner])
+  }, [])
 
   // Pre-build one longer, song-aware break for lock mode: ask the writer for a
   // real song-talk script about the track that just played and what's next,
@@ -1497,9 +1503,10 @@ export function useStation(
   const requestBreak = useCallback((index: number, kind: BreakKind, previousIndex?: number, cachedOnly = false) => {
     const activeTracks = tracksRef.current
     const nextTrack = activeTracks[index]
-    const previousTrack = typeof previousIndex === 'number' ? activeTracks[previousIndex] : undefined
     const queuedAfter = activeTracks[(index + 1) % activeTracks.length]
     const show = isPaulShow(djRef.current) ? paulShow.current.peek() : undefined
+    const previousTrack = previousForBreak(Boolean(show), kind,
+      typeof previousIndex === 'number' ? activeTracks[previousIndex] : undefined)
     const queuedRequests = queuedForBreak(listenerRequestsRef.current, Boolean(show))
     const queuedCall = queuedRequests.find(request => request.audioUrl)
     const scheduled = !queuedCall || (show?.contest && queuedCall.contestId === show.contest.id)
@@ -1623,8 +1630,10 @@ export function useStation(
       const callerVoice = pickCompanionVoice(hostVoices, key)
       const reporterVoice = pickCompanionVoice([...hostVoices, callerVoice], `${key}:reporter`)
 
-      await Promise.all(
-        segments.map(async (segment) => {
+      await recordTakes(
+        segments,
+        activeDj.id === 'sir-paul',
+        async (segment) => {
           if (segment.audioUrl) {
             // Pre-recorded assets (ring, guest spot) point at a static file.
             // Preload them into an in-memory blob so playback at the transition
@@ -1684,21 +1693,28 @@ export function useStation(
           })
           if (voiceResponse.ok && voiceResponse.headers.get('content-type')?.includes('audio')) {
             const blob = await voiceResponse.blob()
-            segment.audioUrl = URL.createObjectURL(blob)
+            if (blob.size) segment.audioUrl = URL.createObjectURL(blob)
           }
-        }),
-      ).catch(() => undefined)
+        },
+      )
 
       plan.segments = segments
-      setBufferStatus('Next break is loaded')
+      setBufferStatus(completeTakes(plan).length ? 'Next break is loaded' : 'Voice recording incomplete')
       return plan
     })().catch((): BreakPlan => {
       const fallback = makeBackupBreak(index, kind, previousIndex)
-      setBufferStatus('Loaded an offline break')
+      setBufferStatus('Break writer unavailable')
       return fallback
     })
 
     preloadRef.current.set(key, promise)
+    if (djRef.current.id === 'sir-paul') {
+      void promise.then(plan => {
+        if (!completeTakes(plan).length && preloadRef.current.get(key) === promise) {
+          preloadRef.current.delete(key)
+        }
+      })
+    }
     if (preloadRef.current.size > 10) {
       const oldest = preloadRef.current.keys().next().value
       if (oldest) preloadRef.current.delete(oldest)
@@ -1734,19 +1750,10 @@ export function useStation(
       const paul = djRef.current.id === 'sir-paul'
       const cachedOnly = paul && document.hidden
       const breakPromise = requestBreak(index, kind, previousIndex, cachedOnly)
-      const standbyPromise = requestStandbyLiner()
       if (paul) {
-        // Never block a locked phone on a timer or a network request. While
-        // visible, let a cold opener finish before resorting to standby.
-        let timer: number | undefined
-        const deadline = cachedOnly ? Promise.resolve(null) : new Promise<null>(resolve => {
-          timer = window.setTimeout(() => resolve(null), kind === 'intro' ? 4500 : BREAK_GRACE_MS)
-        })
-        const plan = await Promise.race([breakPromise, deadline])
-        if (timer !== undefined) window.clearTimeout(timer)
-        if (plan && completeTakes(plan).length) return plan
-        return Promise.race([standbyPromise, Promise.resolve(null)])
+        return awaitPaulBreak(breakPromise, cachedOnly, kind === 'intro' || previousIndex === undefined)
       }
+      const standbyPromise = requestStandbyLiner()
       let fallbackTimer: number | undefined
       const gracePromise = new Promise<'grace'>((resolve) => {
         fallbackTimer = window.setTimeout(() => {
@@ -1974,6 +1981,11 @@ export function useStation(
       phaseRef.current = 'loading'
       setMode('loading')
       setStatus('Cueing the mic')
+      if (paul) {
+        indexRef.current = index
+        setCurrentIndex(index)
+        setNowScript('Preparing Sir Paul’s next break…')
+      }
       const breakPlan = await requestBreakForAir(index, breakKind, previousIndex)
       if (stale()) return
       const rollMusic = () => {
@@ -1987,6 +1999,7 @@ export function useStation(
         djRef.current.id !== airingDjId || tracksRef.current !== activeTracks ||
         cueVersion !== cueVersionRef.current || requests.join(',') !== queuedIds().join(',')
       ))) {
+        if (paul) setNowScript('Music continues while the next break gets ready.')
         rollMusic()
         return
       }
@@ -2404,6 +2417,16 @@ export function useStation(
 
   const skip = useCallback(() => {
     if (!tracksRef.current.length) return
+    // A second tap while Paul is getting ready bypasses the wait. The
+    // interrupted script belongs to this song and must never start later.
+    if (phaseRef.current === 'loading' && djRef.current.id === 'sir-paul') {
+      interrupt()
+      stopRef.current = false
+      songsSinceBreakRef.current = 1
+      setNowScript('Music continues while the next break gets ready.')
+      segueToSong(indexRef.current, countRef.current)
+      return
+    }
     const previousIndex = phaseRef.current === 'song' && djRef.current.id !== 'sir-paul'
       ? indexRef.current : undefined
     interrupt()
@@ -2422,7 +2445,7 @@ export function useStation(
       if (stopRef.current || run !== runRef.current) return
       playBreakThenSong(nextIndex, nextCount, previousIndex)
     })()
-  }, [findPlayableIndex, interrupt, playBreakThenSong])
+  }, [findPlayableIndex, interrupt, playBreakThenSong, segueToSong])
 
   const playTrack = useCallback(
     (index: number) => {
