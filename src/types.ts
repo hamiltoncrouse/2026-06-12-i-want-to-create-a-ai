@@ -172,6 +172,7 @@ export type BreakSegment = {
 }
 
 export type BreakPlan = {
+  extended?: boolean
   feature?: 'weird' | 'trivia' | 'result'
   contest?: { id: string; question: string }
   solved?: boolean

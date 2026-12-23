@@ -1,6 +1,7 @@
 import type { BreakKind, BreakPlan, DjProfile, ListenerRequest } from './types'
 
 export type PaulSlot = BreakKind | 'trivia' | 'result' | 'weird'
+type Pace = 'brief' | 'regular' | 'extended'
 export type Contest = { id: string; question: string }
 
 export function isPaulShow(dj: DjProfile) {
@@ -53,13 +54,24 @@ export function createPaulShow(random = Math.random) {
   const recent: PaulSlot[] = []
   let contest: Contest | undefined
   let teased: PaulSlot | undefined
+  // Pick the pace once per slot. The player may check the same slot for
+  // preloading, a Skip intro, a retry and a locked-screen handoff.
+  let pace: Pace | undefined
+  let untilStory = 1 + Math.floor(random() * 7)
   function peek() {
     if (queue.length < 5) queue.push(...schedule([...recent, ...queue].slice(-12), random))
     const slot = queue[0]
-    const upcoming = !teased && (slot === 'intro' || slot === 'songTalk')
+    if (!pace) {
+      if (slot !== 'songTalk' && slot !== 'caller') pace = 'regular'
+      else if (untilStory <= 0) pace = 'extended'
+      else if (slot === 'songTalk' && random() < 0.24) pace = 'brief'
+      else pace = 'regular'
+    }
+    // A stray promo can double a quick link or derail a story.
+    const upcoming = !teased && (slot === 'intro' || (slot === 'songTalk' && pace === 'regular'))
       ? queue.slice(1, 5).find(item => ['trivia', 'caller', 'newsWeather', 'weird'].includes(item))
       : undefined
-    return { slot, upcoming, contest }
+    return { slot, upcoming, contest, pace }
   }
   function aired(plan: BreakPlan, recording: boolean) {
     if (plan.title === 'Standby liner') return
@@ -75,6 +87,14 @@ export function createPaulShow(random = Math.random) {
     }
     if (upcoming && plan.promoted) teased = upcoming
     if (slot === teased) teased = undefined
+    // A skipped record can use the short forward intro. Give the story
+    // another chance soon if the longer take never made it to air.
+    if (pace === 'extended') {
+      untilStory = plan.extended ? 5 + Math.floor(random() * 8) : 1
+    } else {
+      untilStory--
+    }
+    pace = undefined
     recent.push(slot)
     if (recent.length > 12) recent.shift()
     queue.shift()

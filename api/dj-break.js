@@ -511,6 +511,9 @@ export default async function handler(req, res) {
   const previous = compactTrack(body.previousTrack)
   const previousTrack = paulTalk ? paulPreviousTrack(previous) : previous
   const backSell = paulTalk && Boolean(previousTrack)
+  const pace = body.pace === 'extended' && (backSell || (paulShow && kind === 'caller' && !body.feature))
+    ? 'extended' : body.pace === 'brief' && backSell ? 'brief' : 'regular'
+  const extended = pace === 'extended'
   const patter = preparePatter(body, backSell ? previousTrack : undefined)
   const paulAd = paulShow && kind === 'commercial'
   const solo = paulAd && paulLiveReadDue(body.continuity?.commercialCount)
@@ -524,7 +527,7 @@ export default async function handler(req, res) {
   const pickup = isPaul && !venue && !coHost && kind === 'caller'
     ? paulPickup(recentScripts, Boolean(body.listenerCall)) : undefined
   const isTalk = kind === 'intro' || kind === 'songTalk'
-  const upcoming = paulShow && isTalk ? body.upcoming : undefined
+  const upcoming = paulShow && isTalk && pace === 'regular' ? body.upcoming : undefined
   const promo = paulPromo(upcoming, recentScripts)
   const available = {
     previous: Boolean(previousTrack),
@@ -550,7 +553,7 @@ export default async function handler(req, res) {
     'Use kind newsWeather and one segment with speaker dj. The script is just the segment text. Spell out numbers. No stage directions, tags or markdown.',
   ].join(' ') : [
     'You write what the DJ says between records on a radio station. Every word is spoken aloud by a voice actor, live. You are not describing a DJ; you are the jock.',
-    patterInstructions,
+    patterInstructions(extended),
     'THE STATION.',
     venue
       ? 'This broadcast originates live from inside dj.venue.name, a (dj.venue.cuisine) in context.city, and you are the in-house host. dj.venue (tagline, owners, chef, team, signatureDishes, specials, drinks, events, hours, vibe, lore) replaces real-world news, weather, traffic, and sports: every desk, update, and break is about the room. Use the chef, owners, and staff by name, make people hungry, and treat every listener like a regular.'
@@ -573,7 +576,7 @@ export default async function handler(req, res) {
     coHost
       ? 'This is a TWO-HOST show. The lead host is dj.name (speaker "dj"); the co-host is dj.coHost.name (speaker "cohost"), whose personality is dj.coHost.style. Write a real conversation, not two people taking turns reading lines: each line reacts to the one before it. They answer, contradict, interrupt and needle each other, use first names, step on each other, and trail off. Four to six short segments; do not always start with the lead host or alternate perfectly. For bumper/imaging breaks keep a single "imaging" segment; for newsWeather either host can toss to the reporter and the other can react.'
       : '',
-    paulShow ? paulDirection(kind, recentScripts, { solo, backSell }) : `This is a "${kind}" break. ${activeKindNotes[kind]}`,
+    paulShow ? paulDirection(kind, recentScripts, { solo, backSell, pace }) : `This is a "${kind}" break. ${activeKindNotes[kind]}`,
     promo ? 'Tease the booked feature in promo in one fresh, conversational aside before introducing nextTrack. Use your own words. Allow extra words for it. Never specify a time or promise any other feature.' : '',
     promo && upcoming === 'weird' ? 'Mention the search for News of the Weird. No story details or guarantee of a story yet.' : '',
     pickup ? 'Phone exception to the opening rules: the first dj line is pickup verbatim. Paul knows nothing about this caller until they speak.' : '',
@@ -705,6 +708,13 @@ export default async function handler(req, res) {
           plan.script = plan.segments.map(s => s.text).join(' ')
         }
         plan.promoted = true
+      }
+      if (extended) {
+        // Retry an overrun so the end of the story and the next record ID
+        // both fit in the voice recording and the show's recent history.
+        const words = plan.script.replace(/\[[^\]]*\]/g, '').trim().split(/\s+/).length
+        if (words > 120 || plan.script.length > 900) continue
+        if (words >= 60) plan.extended = true
       }
       send({ ...plan, source: 'openai', writerModel: model })
       return

@@ -1573,8 +1573,9 @@ export function useStation(
     const queuedCall = queuedRequests.find(request => request.audioUrl)
     const scheduled = !queuedCall || (show?.contest && queuedCall.contestId === show.contest.id)
     const feature = scheduled && show && ['weird', 'trivia', 'result'].includes(show.slot) ? show.slot : undefined
+    const pace = show && !queuedCall && (previousTrack || show.slot === 'caller') ? show.pace : undefined
     const requestKey = queuedRequests.map((request) => request.id).join(',') || 'no-requests'
-    const usageTip = selectUsageTip(kind)
+    const usageTip = pace === 'extended' || pace === 'brief' ? undefined : selectUsageTip(kind)
     const steeringKey = JSON.stringify({
       targetMoods: steeringRef.current.targetMoods,
       targetGenres: steeringRef.current.targetGenres,
@@ -1589,6 +1590,7 @@ export function useStation(
       index,
       kind,
       feature || '',
+      pace || '',
       show?.contest?.id || '',
       show?.upcoming || '',
       previousTrack?.id || 'no-prev',
@@ -1648,6 +1650,7 @@ export function useStation(
             context: contextRef.current,
             kind,
             feature,
+            pace,
             contestId: show?.contest?.id,
             upcoming: scheduled ? show?.upcoming : undefined,
             thisShow: activeDj.id === 'sir-paul' ? showScriptsRef.current : undefined,

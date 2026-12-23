@@ -108,6 +108,71 @@ test('Paul reacts to the finished recording using its notes and retries a next-o
   assert.equal(res.body.script, script)
 })
 
+test('longer links drop the quick exit and promo, preserving the previous and next record IDs', async () => {
+  process.env.OPENAI_API_KEY = 'test-only'
+  const requests = []
+  const script = 'That was Blue in Green, Miles Davis. I had my hand on the fader and I left it there. ' +
+    'There’s a chap downstairs who whistles while he sorts the post. He stopped in the middle of an envelope. ' +
+    'I thought he was listening. Then I realised he was waiting for the next note, just like me. ' +
+    'Now here’s Tony Bennett, I Could Write a Book.'
+  globalThis.fetch = async (_, options) => {
+    requests.push(JSON.parse(options.body))
+    return Response.json({ output_text: JSON.stringify({ kind: 'songTalk',
+      segments: [{ speaker: 'dj', text: requests.length === 1 ? 'and '.repeat(125) + script : script }],
+    }) })
+  }
+  const body = { kind: 'songTalk', dj: { id: 'sir-paul' }, pace: 'extended', upcoming: 'trivia',
+    previousTrack: { title: 'Blue in Green', artist: 'Miles Davis' },
+    nextTrack: { title: 'I Could Write a Book', artist: 'Tony Bennett' } }
+  const res = response()
+  await handler({ method: 'POST', body }, res)
+  assert.equal(requests.length, 2)
+  for (const request of requests) {
+    assert.match(request.instructions, /70–95 words/)
+    assert.doesNotMatch(request.instructions, /hit the title, get out|25–45 words/)
+    assert.equal(JSON.parse(request.input).promo, undefined)
+  }
+  assert.equal(res.body.extended, true)
+  assert.equal(res.body.script, script)
+  assert.equal(res.body.segments.length, 1)
+  for (const [fields, rule] of [
+    [{ pace: 'brief' }, /15–23 words/],
+    [{ pace: 'regular' }, /25–45 words/],
+    [{ previousTrack: undefined }, /15–38 words/],
+    [{ dj: { id: 'dex-monroe' } }, /Shape of this break/],
+  ]) {
+    const normal = response()
+    await handler({ method: 'POST', body: { ...body, ...fields } }, normal)
+    assert.match(requests.at(-1).instructions, rule)
+    assert.equal(normal.body.extended, undefined)
+  }
+})
+
+test('a longer fictional call keeps its pickup and five turns while a real call stays untouched', async () => {
+  process.env.OPENAI_API_KEY = 'test-only'
+  let request
+  globalThis.fetch = async (_, options) => {
+    request = JSON.parse(options.body)
+    const recorded = Boolean(JSON.parse(request.input).listenerCall)
+    const segments = ['dj', 'caller', 'dj', 'caller', 'dj'].slice(0, recorded ? 3 : 5)
+      .map(speaker => ({ speaker, text: 'I thought I knew exactly what was in that box until I got it home.' }))
+    return Response.json({ output_text: JSON.stringify({ kind: 'caller', segments }) })
+  }
+  const body = { kind: 'caller', dj: { id: 'sir-paul' }, pace: 'extended' }
+  const res = response()
+  await handler({ method: 'POST', body }, res)
+  assert.match(request.instructions, /80–105 words/)
+  assert.doesNotMatch(request.instructions, /40–65 words/)
+  assert.equal(res.body.extended, true)
+  assert.equal(res.body.segments[0].text, JSON.parse(request.input).pickup)
+  assert.equal(res.body.segments.length, 5)
+  const real = response()
+  await handler({ method: 'POST', body: { ...body, listenerCall: { text: 'Hi Paul.' } } }, real)
+  assert.doesNotMatch(request.instructions, /80–105 words/)
+  assert.equal(real.body.extended, undefined)
+  assert.equal(real.body.segments[1].text, 'Hi Paul.')
+})
+
 test('spoken IDs allow edition labels, numbers and punctuation without dropping the song', () => {
   const link = script => ({ kind: 'songTalk', segments: [{ speaker: 'dj', text: script }], script })
   const previous = { title: 'Summer of ’69 (Live)', artist: 'Bryan Adams' }
